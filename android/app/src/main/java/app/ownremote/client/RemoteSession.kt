@@ -74,7 +74,7 @@ internal class RemoteSession(
     private val onIceDiagnostics: (String?) -> Unit,
     private val onDisplays: (String, List<RemoteDisplay>) -> Unit,
     private val onDisplaySwitch: (DisplaySwitchEvent) -> Unit,
-    private val onPrivacyState: (Boolean) -> Unit,
+    private val onPrivacyState: (Boolean, Boolean) -> Unit,
     private val onHostMacs: (List<String>) -> Unit,
     private val onPowerResult: (String, Boolean) -> Unit,
     private val onQuickLatency: (String) -> Unit,
@@ -543,7 +543,9 @@ internal class RemoteSession(
                             "cursor-bitmap" -> if (size <= CursorBitmapPacket.maxBytes) receiveCursorBitmap(message)
                             "display-switch-result" -> receiveDisplaySwitchResult(message)
                             "view-ink-ready", "view-ink-stop" -> if (size <= 256) receiveViewingInk(message)
-                            "privacy-state" -> onPrivacyState(message.optBoolean("enabled", false))
+                            "privacy-state" -> if (size <= 96 && message.opt("enabled") is Boolean) {
+                                onPrivacyState(message.optBoolean("enabled"), message.optBoolean("failed"))
+                            }
                             "secure-desktop-state" -> if (size <= 96 && message.has("locked")) {
                                 onSecureDesktopState(message.optBoolean("locked", false))
                             }

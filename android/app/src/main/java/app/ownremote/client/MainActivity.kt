@@ -22,6 +22,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Point
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
@@ -402,6 +403,7 @@ open class MainActivity : Activity() {
             edgeMarginPx = dp(28).toFloat(),
             pointerTapSlopPx = touchSlop,
             pointerPanMarginPx = dp(8).toFloat(),
+            density = resources.displayMetrics.density,
         ).apply {
             touchpadSensitivity = preferences.getFloat("touchpad_sensitivity", 1.0f).coerceIn(0.4f, 2.5f)
             capturedMouseSensitivity = preferences.getFloat("captured_mouse_sensitivity", 1.0f).coerceIn(0.4f, 2.5f)
@@ -2316,8 +2318,8 @@ open class MainActivity : Activity() {
         syncTouchModeUi()
         showBanner(
             when (touchEngine.mode) {
-                TouchMode.TOUCHPAD -> "单指滑动移动鼠标，按住约 300 毫秒后滑动拖拽，双指轻点右键"
-                TouchMode.DIRECT -> "屏幕触控：指哪点哪，长按右键，双指缩放"
+                TouchMode.TOUCHPAD -> "单指移动鼠标，长按后拖拽。双指轻点右键，捏合缩放，放大后双指同向移动画面"
+                TouchMode.DIRECT -> "屏幕触控：指哪点哪，长按右键。双指捏合缩放，放大后双指同向移动画面"
                 TouchMode.NATIVE_TOUCH -> "Windows 原生多点触控：支持多指触控、双指缩放与滚动"
             }
         )
@@ -2736,8 +2738,7 @@ open class MainActivity : Activity() {
                 clearPointerState()
                 gameOverlay.releaseHeldInputs()
                 displayButton.isEnabled = false
-                displaySwitchCover.text = "正在切换到 ${target.label}"
-                displaySwitchCover.visibility = View.VISIBLE
+                displayButton.text = "切屏中…"
             }
             else -> showBanner("暂时无法切屏，请稍后再试")
         }
@@ -4263,8 +4264,7 @@ open class MainActivity : Activity() {
             if (saved != null && saved != current && list.any { it.id == saved } &&
                 active != null && active.switchDisplay(saved)) {
                 displayButton.isEnabled = false
-                displaySwitchCover.text = "正在切换到常用显示器…"
-                displaySwitchCover.visibility = View.VISIBLE
+                displayButton.text = "切屏中…"
             }
         }
     }
@@ -4272,7 +4272,6 @@ open class MainActivity : Activity() {
     private fun displaySwitchUpdated(event: DisplaySwitchEvent) {
         when (event) {
             DisplaySwitchEvent.WAITING_FOR_FRAME -> {
-                renderer.clearImage()
                 displayFrameRevision++
             }
             DisplaySwitchEvent.COMPLETE, DisplaySwitchEvent.REJECTED -> {
@@ -4365,10 +4364,11 @@ open class MainActivity : Activity() {
         }
     }
 
-    private fun privacyStateReceived(enabled: Boolean) {
+    private fun privacyStateReceived(enabled: Boolean, failed: Boolean) {
         privacyEnabled = enabled
         privacyButton.text = if (enabled) "关防窥" else "防窥"
         syncDrawerTileStyles()
+        if (failed) showBanner("被控电脑未能切换防窥屏")
     }
 
     private fun hostMacsReceived(macs: List<String>) {
@@ -6419,10 +6419,7 @@ open class MainActivity : Activity() {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 main.removeCallbacks(longPressCheck)
                 if (action.pointerCount == 2) {
-                    dispatchPointerActions(
-                        active,
-                        touchEngine.onSecondPointerDown(action.getX(0), action.getY(0), action.getX(1), action.getY(1), now)
-                    )
+                    dispatchPointerActions(active, beginTwoFingerGesture(action))
                 } else cancelTouchGesture(active)
             }
             MotionEvent.ACTION_MOVE -> {
@@ -6459,16 +6456,23 @@ open class MainActivity : Activity() {
         return true
     }
 
-    private fun twoFingerMove(event: MotionEvent, frameWidth: Int, frameHeight: Int): List<PointerAction> {
+    private fun twoFingerMove(event: MotionEvent, frameWidth: Int, frameHeight: Int, allowRemoteScroll: Boolean = true): List<PointerAction> {
         val zoom = touchEngine.zoom
         val panX = touchEngine.panX
         val panY = touchEngine.panY
         val actions = touchEngine.onTwoFingerMove(
             event.getX(0), event.getY(0), event.getX(1), event.getY(1),
-            viewer.width, viewer.height, frameWidth, frameHeight,
+            viewer.width, viewer.height, frameWidth, frameHeight, event.eventTime, allowRemoteScroll,
         )
         if (zoom != touchEngine.zoom || panX != touchEngine.panX || panY != touchEngine.panY) applyViewportTransform()
         return actions
+    }
+
+    @Suppress("DEPRECATION")
+    private fun beginTwoFingerGesture(event: MotionEvent): List<PointerAction> {
+        val realSize = Point().also { windowManager.defaultDisplay.getRealSize(it) }
+        return touchEngine.onSecondPointerDown(event.getX(0), event.getY(0), event.getX(1), event.getY(1),
+            event.eventTime, minOf(realSize.x, realSize.y))
     }
 
     private fun viewingTouch(event: MotionEvent): Boolean {
@@ -6481,12 +6485,12 @@ open class MainActivity : Activity() {
             }
             MotionEvent.ACTION_POINTER_DOWN -> if (event.pointerCount == 2) {
                 viewerAnnotation.finish()
-                touchEngine.onSecondPointerDown(event.getX(0), event.getY(0), event.getX(1), event.getY(1), event.eventTime)
+                beginTwoFingerGesture(event)
             } else {
                 touchEngine.onCancel()
             }
             MotionEvent.ACTION_MOVE -> if (event.pointerCount >= 2) {
-                twoFingerMove(event, fw, fh)
+                twoFingerMove(event, fw, fh, allowRemoteScroll = false)
             } else {
                 viewerAnnotation.append(event.x, event.y)
             }

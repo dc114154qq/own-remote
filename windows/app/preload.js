@@ -147,7 +147,7 @@ contextBridge.exposeInMainWorld('remote', Object.freeze({
   setSessionMiniOpacity: (id, opacity) => ipcRenderer.invoke('remote:session-mini-opacity', { id, opacity }),
   setPreviewWindowOptions: (value) => ipcRenderer.invoke('remote:preview-window-options', value),
   toggleAllWindows: () => ipcRenderer.invoke('remote:toggle-all-windows'),
-  privacy: (id, enabled) => ipcRenderer.invoke('remote:privacy', { id, enabled }),
+  privacy: (id, enabled, remotely) => ipcRenderer.invoke('remote:privacy', { id, enabled, remotely }),
   privacySettings: (value) => ipcRenderer.invoke('remote:privacy-settings', value),
   choosePrivacyImage: () => ipcRenderer.invoke('remote:privacy-choose-image'),
   setWolRelayAllowed: (allowed) => ipcRenderer.invoke('remote:wol-relay-allowed', allowed),

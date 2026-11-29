@@ -312,13 +312,13 @@ function syncHostCursor(call) {
   if (!call.hostCursor) return;
   const enabled = current === call && call.cursorNegotiated && call.nativeCapture?.track === call.videoSender?.track &&
     call.videoSender?.track?.readyState === 'live' && !call.nativeCapture.failed && !call.switchingDisplay &&
-    !call.promotingNativeCapture && !call.changingVirtualTopology && !call.privacyActive && !call.inputRestartPending && routeAllowed(call) &&
+    !call.promotingNativeCapture && !call.changingVirtualTopology && !call.inputRestartPending && routeAllowed(call) &&
     call.channel?.readyState === 'open' && call.hostCursorChannel?.readyState === 'open';
   if (enabled) call.hostCursor.start(call.displayId);
   else call.hostCursor.stop();
   if (call.startupNativeTrack && call.descriptionApplied && call.cursorNegotiated && routeAllowed(call) &&
       call.channel?.readyState === 'open' && call.hostCursorChannel?.readyState === 'open' &&
-      !call.qualityApplying && !call.switchingDisplay && !call.privacyActive && !call.privacyChanging &&
+      !call.qualityApplying && !call.switchingDisplay &&
       !call.changingVirtualTopology && !call.inputRestartPending && !call.restartInProgress) {
     const fallback = call.startupNativeTrack;
     call.startupNativeTrack = undefined;
@@ -427,7 +427,7 @@ async function openHostNativeCapture(call, display) {
 
 async function selectNativeHostTrack(call, fallback, mode, startup = false) {
   if (current !== call || !call.cursorNegotiated || call.hostCursorChannel?.readyState !== 'open' ||
-      call.privacyActive || call.privacyChanging || !routeAllowed(call) || call.videoSender?.track !== fallback) return;
+      !routeAllowed(call) || call.videoSender?.track !== fallback) return;
   const generation = call.restartCount;
   const display = call.displayId;
   const capture = await openHostNativeCapture(call, display);
@@ -440,7 +440,7 @@ async function selectNativeHostTrack(call, fallback, mode, startup = false) {
   try {
     if (!usable() || call.videoSender?.track !== fallback || (mode && !sameScreenMode(capture.size, mode))) return;
     if (startup) {
-      if (call.switchingDisplay || call.privacyActive || call.privacyChanging || call.previewChanging ||
+      if (call.switchingDisplay || call.previewChanging ||
           call.changingVirtualTopology || call.qualityApplying || call.inputRestartPending || call.restartInProgress) return;
       call.promotingNativeCapture = promoting = true;
     }
@@ -720,21 +720,15 @@ async function setHostPreview(call, target, request, slotIndex = 0) {
 }
 
 async function setHostPrivacy(call, enabled, remotely = false) {
-  if (call.privacyChanging || (enabled && (call.previewChanging || call.switchingDisplay ||
-      call.promotingNativeCapture || call.changingVirtualTopology))) {
-    return call.privacyActive;
+  if (current !== call || call.privacyChanging || (remotely && !canControl(call))) return;
+  if (enabled && (call.previewChanging || call.switchingDisplay || call.changingVirtualTopology)) {
+    if (remotely) sendData(call, { type: 'privacy-state', enabled: Boolean(call.privacyActive), failed: true });
+    else notice('屏幕切换中，请稍后再开启防窥屏。');
+    return;
   }
   call.privacyChanging = true;
-  if (enabled) stopHostAnnotation(call, true);
   try {
-    if (enabled && call.nativeCapture && call.nativeCapture.track === call.videoSender?.track &&
-        !await restoreHostVideo(call)) return call.privacyActive;
-    if (enabled && (call.previewSlots || []).some((slot) => slot.displayId)) {
-      await stopHostPreview(call);
-      for (const slot of call.previewSlots || []) sendPreviewState(call, slot, 0, true);
-    }
-    if (current === call && (!remotely || canControl(call))) call.privacyActive = Boolean(await api.privacy(call.id, enabled));
-    return call.privacyActive;
+    await api.privacy(call.id, enabled, remotely);
   } finally {
     call.privacyChanging = false;
   }
@@ -770,6 +764,8 @@ async function switchHostDisplay(call, targetId) {
       return;
     }
     if (!replacement || replacement.readyState !== 'live') throw Error('新显示器未提供画面。');
+    await waitForCaptureFrame(call, replacement);
+    if (current !== call) return;
     replacement.contentHint = 'motion';
     await call.videoSender.replaceTrack(replacement);
     if (current !== call) return;
@@ -787,19 +783,12 @@ async function switchHostDisplay(call, targetId) {
     await closeHostNativeCapture(call);
     previous.stop();
     watchHostVideoTrack(call, replacement);
-    await selectNativeHostTrack(call, replacement);
-    if (current !== call) return;
-    if (canControl(call) && call.nativeCapture?.token) {
-      const cursorAfterSwitch = api.readNativeCursor(call.nativeCapture.token);
-      if (cursorAfterSwitch?.offScreen === true) {
-        await api.input(call.id, { type: 'move', x: 0.5, y: 0.5 }).catch(() => {});
-      }
-    }
-    await setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
     const mids = advertisedPreviewMids(call);
     sendData(call, { type: 'displays', current: info.current, displays: info.displays, switchResult: true,
       previewMid: mids[0], ...(mids.length ? { previewMids: mids } : {}) });
     result(true);
+    if (call.cursorNegotiated) call.startupNativeTrack = replacement;
+    await setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
   } catch (error) {
     if (current !== call) return;
     if (!committed && replacement && call.videoSender?.track === replacement) {
@@ -828,7 +817,7 @@ async function switchHostDisplay(call, targetId) {
     }
     call.switchingDisplay = false;
     if (call.nativeCapture?.failed) void restoreHostVideo(call);
-    else if (call.nativeCapture) syncHostCursor(call);
+    else syncHostCursor(call);
     if (current === call && committed) void sendHostScreenModes(call);
   }
 }
@@ -3254,8 +3243,6 @@ function adoptChannel(call, channel) {
     } else if (event.type === 'privacy' && call.role === 'host') {
       if (data.length <= 96 && canControl(call) && typeof event.enabled === 'boolean') {
         await setHostPrivacy(call, event.enabled, true);
-        $('toggle-privacy').textContent = call.privacyActive ? '关闭防窥屏' : '开启防窥屏';
-        sendData(call, { type: 'privacy-state', enabled: Boolean(call.privacyActive) });
       }
     } else if (event.type === 'displays' && call.role === 'controller') {
       if (Array.isArray(event.displays) && event.displays.length > 0) {
@@ -3338,6 +3325,7 @@ function adoptChannel(call, channel) {
         closeAllPreviewWindows();
       }
       $('toggle-privacy').textContent = call.privacyActive ? '关闭防窥屏' : '开启防窥屏';
+      if (event.failed === true) notice('被控电脑未能切换防窥屏。');
       refreshPreview(call);
     } else if (event.type === 'secure-desktop-state' && call.role === 'controller') {
       if (data.length <= 96 && typeof event.locked === 'boolean') {
@@ -3961,6 +3949,7 @@ function disposeCall(call) {
   if (call.displaySwitch?.frame !== undefined) video.cancelVideoFrameCallback(call.displaySwitch.frame);
   if (call.screenModePending?.frame !== undefined) video.cancelVideoFrameCallback(call.screenModePending.frame);
   call.cancelCapture?.();
+  call.cancelCaptureFrame?.();
   clearTimeout(call.qualityControl?.timeout);
   call.qualityControl?.requests.cancel();
   clearTimeout(call.fastPathTimer);
@@ -4037,7 +4026,7 @@ async function flushIncoming(call) {
 
 async function publish(call, kind, sdp, restart = false) {
   if (!isActiveCall(call)) return false;
-  const cursorOverlay = kind === 'offer' ? !call.dataOnly && call.permissions.includes('view') :
+  const cursorOverlay = kind === 'offer' ? Boolean(call.mainVideoTransceiver) :
     Boolean(call.hostCursorChannel);
   const initialQualityApplied = kind === 'answer' && !restart ? startupVideoQuality(call.lastQuality) : undefined;
   const sent = await api.signal(call.id, kind, { sdp, restart, cursorOverlay,
@@ -4263,6 +4252,27 @@ async function acquireCapture(call, withAudio = true, display, purpose) {
       if (call.cancelCapture === cancel) cancel(error);
     });
   });
+}
+
+async function waitForCaptureFrame(call, track) {
+  const probe = track.clone();
+  let reader;
+  let timer;
+  try {
+    reader = new MediaStreamTrackProcessor({ track: probe, maxBufferSize: 1 }).readable.getReader();
+    const deadline = new Promise((_, reject) => {
+      call.cancelCaptureFrame = () => reject(Error('已停止等待新显示器画面。'));
+      timer = setTimeout(call.cancelCaptureFrame, 2500);
+    });
+    const { value: frame } = await Promise.race([reader.read(), deadline]);
+    if (!frame) throw Error('新显示器未提供画面。');
+    frame.close();
+  } finally {
+    clearTimeout(timer);
+    call.cancelCaptureFrame = undefined;
+    if (reader) void reader.cancel().catch(() => {});
+    probe.stop();
+  }
 }
 
 async function startController(peer, pin, requested, selectedAudioMode, quickView = false) {
@@ -4590,11 +4600,20 @@ const events = {
       }
     }
   },
-  'privacy-state': ({ enabled }) => {
-    if (!current || current.fileOnly || current.role !== 'host') return;
-    current.privacyActive = enabled === true;
-    $('toggle-privacy').textContent = current.privacyActive ? '关闭防窥屏' : '开启防窥屏';
-    sendData(current, { type: 'privacy-state', enabled: current.privacyActive });
+  'privacy-state': ({ id, enabled, failed }) => {
+    const call = current;
+    if (call?.id !== id || call.fileOnly || call.role !== 'host') return;
+    call.privacyActive = enabled === true;
+    if (call.privacyActive) {
+      stopHostAnnotation(call, true);
+      if (call.previewSlots?.some((slot) => slot.displayId)) {
+        void stopHostPreview(call);
+        for (const slot of call.previewSlots) sendPreviewState(call, slot, 0, true);
+      }
+    }
+    $('toggle-privacy').textContent = call.privacyActive ? '关闭防窥屏' : '开启防窥屏';
+    if (failed) notice('未能切换防窥屏。');
+    sendData(call, { type: 'privacy-state', enabled: call.privacyActive, failed: failed || undefined });
   },
   'secure-desktop-state': ({ id, locked }) => {
     if (!current || current.id !== id || current.role !== 'host' || typeof locked !== 'boolean') return;
@@ -5473,8 +5492,6 @@ $('toggle-privacy').addEventListener('click', run(async () => {
   const next = !call.privacyActive;
   if (call.role === 'host') {
     await setHostPrivacy(call, next);
-    $('toggle-privacy').textContent = call.privacyActive ? '关闭防窥屏' : '开启防窥屏';
-    sendData(call, { type: 'privacy-state', enabled: Boolean(call.privacyActive) });
   } else if (canControl(call)) {
     sendData(call, { type: 'privacy', enabled: next });
   }

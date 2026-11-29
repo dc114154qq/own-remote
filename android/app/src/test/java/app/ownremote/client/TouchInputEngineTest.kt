@@ -12,26 +12,26 @@ class TouchInputEngineTest {
         val engine = TouchInputEngine(tapSlopPx = 8f, edgeMarginPx = 0f)
         engine.onSecondPointerDown(400f, 350f, 410f, 380f, 1000L)
         assertEquals(listOf(PointerAction.Wheel(0f, -15f)),
-            engine.onTwoFingerMove(402f, 358f, 413f, 395f, 1000, 800, 1000, 800))
+            engine.onTwoFingerMove(402f, 358f, 413f, 395f, 1000, 800, 1000, 800, nowMs = 1016L))
 
         // Finger spacing changes substantially after scrolling starts, but the viewport stays put.
         assertEquals(listOf(PointerAction.Wheel(0f, -180f)),
-            engine.onTwoFingerMove(408f, 383f, 403f, 440f, 1000, 800, 1000, 800))
+            engine.onTwoFingerMove(408f, 383f, 403f, 440f, 1000, 800, 1000, 800, nowMs = 1032L))
         assertEquals(listOf(PointerAction.Wheel(0f, 180f)),
-            engine.onTwoFingerMove(408f, 343f, 403f, 395f, 1000, 800, 1000, 800))
-        assertTrue(engine.onTwoFingerMove(408f, 343f, 403f, 395f, 1000, 800, 1000, 800).isEmpty())
+            engine.onTwoFingerMove(408f, 343f, 403f, 395f, 1000, 800, 1000, 800, nowMs = 1048L))
+        assertTrue(engine.onTwoFingerMove(408f, 343f, 403f, 395f, 1000, 800, 1000, 800, nowMs = 1064L).isEmpty())
         assertEquals(1f, engine.zoom)
         assertEquals(0f, engine.panX)
         assertEquals(0f, engine.panY)
         assertTrue(engine.onTwoFingerUp(1050L).isEmpty())
 
         engine.onSecondPointerDown(300f, 400f, 600f, 400f, 1000L)
-        assertTrue(engine.onTwoFingerMove(240f, 400f, 660f, 400f, 1000, 800, 1000, 800).isEmpty())
+        assertTrue(engine.onTwoFingerMove(240f, 400f, 660f, 400f, 1000, 800, 1000, 800, nowMs = 1016L).isEmpty())
         assertEquals(1.4f, engine.zoom)
         assertTrue(engine.onTwoFingerUp(1050L).isEmpty())
         val beforePan = engine.panX
         engine.onSecondPointerDown(240f, 400f, 660f, 400f, 1000L)
-        assertTrue(engine.onTwoFingerMove(270f, 400f, 690f, 400f, 1000, 800, 1000, 800).isEmpty())
+        assertTrue(engine.onTwoFingerMove(270f, 400f, 690f, 400f, 1000, 800, 1000, 800, nowMs = 1016L).isEmpty())
         assertEquals(30f, engine.panX - beforePan, .001f)
     }
 
@@ -80,7 +80,7 @@ class TouchInputEngineTest {
         fun point() = engine.screenToNormalized(focusX, focusY, 1000, 1000, 1000, 500, clampAlways = false)!!
         val initial = point()
         engine.onSecondPointerDown(650f, focusY, 750f, focusY, 1000L)
-        assertTrue(engine.onTwoFingerMove(625f, focusY, 775f, focusY, 1000, 1000, 1000, 500).isEmpty())
+        assertTrue(engine.onTwoFingerMove(625f, focusY, 775f, focusY, 1000, 1000, 1000, 500, nowMs = 1016L).isEmpty())
         assertEquals(1.5f, engine.zoom, .001f)
         assertEquals(initial.first, point().first, .001f)
         assertEquals(initial.second, point().second, .001f)
@@ -88,10 +88,68 @@ class TouchInputEngineTest {
 
         engine.resetZoom()
         engine.onSecondPointerDown(600f, 500f, 800f, 500f, 1200L)
-        engine.onTwoFingerMove(615f, 500f, 785f, 500f, 1000, 1000, 1000, 500)
+        engine.onTwoFingerMove(615f, 500f, 785f, 500f, 1000, 1000, 1000, 500, nowMs = 1216L)
         assertEquals(.85f, engine.zoom, .001f)
-        engine.onTwoFingerMove(650f, 500f, 750f, 500f, 1000, 1000, 1000, 500)
+        engine.onTwoFingerMove(650f, 500f, 750f, 500f, 1000, 1000, 1000, 500, nowMs = 1232L)
         assertEquals(.85f, engine.zoom, .001f)
+        engine.onTwoFingerMove(637.5f, 500f, 762.5f, 500f, 1000, 1000, 1000, 500, nowMs = 1248L)
+        assertEquals(1.0625f, engine.zoom, .001f)
+    }
+
+    @Test
+    fun parallelPanWithUnevenFingersNeverTurnsIntoPinchInEitherMouseMode() {
+        for (mode in listOf(TouchMode.TOUCHPAD, TouchMode.DIRECT)) {
+            val engine = TouchInputEngine(tapSlopPx = 10f, edgeMarginPx = 0f)
+            engine.changeMode(mode)
+            fun move(first: Float, second: Float, at: Long) =
+                engine.onTwoFingerMove(first, 400f, second, 400f, 1000, 800, 1000, 800, nowMs = at)
+
+            engine.onSecondPointerDown(400f, 400f, 600f, 400f, 1000L)
+            assertTrue(move(350f, 650f, 1016L).isEmpty())
+            assertEquals(1.5f, engine.zoom, .001f)
+            assertTrue(engine.onTwoFingerUp(1100L).isEmpty())
+
+            engine.onSecondPointerDown(350f, 400f, 650f, 400f, 1200L)
+            assertTrue(move(350f, 663f, 1216L).isEmpty()) // The second finger starts ahead.
+            assertEquals(0f, engine.panX, .001f)
+            assertEquals(1.5f, engine.zoom, .001f)
+            assertTrue(move(360f, 680f, 1232L).isEmpty()) // Parallel motion with a change in span.
+            assertEquals(20f, engine.panX, .001f)
+            assertTrue(move(340f, 700f, 1248L).isEmpty()) // Later motion stays a pan.
+            assertEquals(20f, engine.panX, .001f)
+            assertEquals(1.5f, engine.zoom, .001f)
+            assertTrue(engine.onTwoFingerUp(1300L).isEmpty())
+        }
+    }
+
+    @Test
+    fun pinchIntentSurvivesParallelMotionAndCanStartWithOneAnchoredFinger() {
+        val engine = TouchInputEngine(tapSlopPx = 10f, edgeMarginPx = 0f)
+        engine.changeMode(TouchMode.DIRECT)
+        engine.onSecondPointerDown(400f, 400f, 600f, 400f, 1000L)
+        assertTrue(engine.onTwoFingerMove(400f, 400f, 625f, 400f, 1000, 800, 1000, 800, nowMs = 1016L).isEmpty())
+        assertEquals(1f, engine.zoom, .001f)
+        assertTrue(engine.onTwoFingerMove(400f, 400f, 625f, 400f, 1000, 800, 1000, 800, nowMs = 1515L).isEmpty())
+        assertEquals(1f, engine.zoom, .001f)
+        assertTrue(engine.onTwoFingerMove(400f, 400f, 625f, 400f, 1000, 800, 1000, 800, nowMs = 1516L).isEmpty())
+        assertEquals(1.125f, engine.zoom, .001f)
+        val pan = engine.panX
+        assertTrue(engine.onTwoFingerMove(440f, 400f, 665f, 400f, 1000, 800, 1000, 800, nowMs = 1532L).isEmpty())
+        assertEquals(1.125f, engine.zoom, .001f)
+        assertEquals(pan, engine.panX, .001f)
+        assertTrue(engine.onTwoFingerUp(1550L).isEmpty())
+        assertTrue(engine.onUp(1560L).isEmpty())
+    }
+
+    @Test
+    fun initialMotionBelowSystemSlopWaits50Milliseconds() {
+        val engine = TouchInputEngine(tapSlopPx = 15f, pointerTapSlopPx = 8f, edgeMarginPx = 0f)
+        fun move(at: Long) = engine.onTwoFingerMove(406f, 400f, 606f, 400f, 1000, 800, 1000, 800, nowMs = at)
+        engine.onSecondPointerDown(400f, 400f, 600f, 400f, 1000L)
+        assertTrue(move(1016L).isEmpty())
+        assertTrue(move(1065L).isEmpty())
+        assertEquals(listOf(PointerAction.Wheel(-6f, 0f)), move(1066L))
+        assertTrue(engine.onTwoFingerUp(1100L).isEmpty())
     }
 
     @Test
@@ -131,7 +189,7 @@ class TouchInputEngineTest {
         assertTrue(engine.onUp(1330).isEmpty())
 
         chord(2000)
-        engine.onTwoFingerMove(103f, 112f, 197f, 88f, 1000, 800, 1000, 800)
+        engine.onTwoFingerMove(103f, 112f, 197f, 88f, 1000, 800, 1000, 800, nowMs = 1416L)
         assertTrue(engine.onTwoFingerUp(2100).isEmpty())
         assertTrue(engine.onUp(2110).isEmpty())
     }
@@ -161,7 +219,7 @@ class TouchInputEngineTest {
     fun fullScreenPointerPansZoomedVideoByTheVisibleEdgeOverflow() {
         val engine = TouchInputEngine(tapSlopPx = 10f, edgeMarginPx = 0f)
         engine.onSecondPointerDown(300f, 400f, 700f, 400f, 1000L)
-        engine.onTwoFingerMove(100f, 400f, 900f, 400f, 1000, 800, 1000, 800)
+        engine.onTwoFingerMove(100f, 400f, 900f, 400f, 1000, 800, 1000, 800, nowMs = 1016L)
         engine.onTwoFingerUp(1050L)
         assertEquals(VideoViewport(-500f, -400f, 2000f, 1600f), engine.computeViewport(1000, 800, 1000, 800))
 
@@ -188,7 +246,7 @@ class TouchInputEngineTest {
         val engine = TouchInputEngine(tapSlopPx = 10f, edgeMarginPx = 0f, pointerPanMarginPx = 16f)
         engine.fitMode = DisplayFitMode.FILL
         engine.onSecondPointerDown(300f, 400f, 700f, 400f, 1000L)
-        engine.onTwoFingerMove(250f, 400f, 650f, 400f, 1000, 800, 1100, 800)
+        engine.onTwoFingerMove(250f, 400f, 650f, 400f, 1000, 800, 1100, 800, nowMs = 1016L)
         engine.onTwoFingerUp(1050L)
         assertEquals(VideoViewport(-100f, 0f, 1100f, 800f), engine.computeViewport(1000, 800, 1100, 800))
 
@@ -205,7 +263,7 @@ class TouchInputEngineTest {
     fun virtualTouchpadKeepsTheHotspotAtTheVisibleEdgeWhileTheVideoPans() {
         val engine = TouchInputEngine(tapSlopPx = 10f, edgeMarginPx = 0f)
         engine.onSecondPointerDown(300f, 400f, 700f, 400f, 1000L)
-        engine.onTwoFingerMove(100f, 400f, 900f, 400f, 1000, 800, 1000, 800)
+        engine.onTwoFingerMove(100f, 400f, 900f, 400f, 1000, 800, 1000, 800, nowMs = 1016L)
         engine.onTwoFingerUp(1050L)
         val viewport = requireNotNull(engine.computeViewport(1000, 800, 1000, 800))
         val move = engine.moveLocalPointer(0.735f, 0.5f, 50f, 0f, viewport,
@@ -346,7 +404,7 @@ class TouchInputEngineTest {
 
         // Two-finger pinch zooms cleanly
         engine.onSecondPointerDown(400f, 500f, 600f, 500f, 1000L)
-        engine.onTwoFingerMove(300f, 500f, 700f, 500f, 2656, 1220, 2560, 1600)
+        engine.onTwoFingerMove(300f, 500f, 700f, 500f, 2656, 1220, 2560, 1600, nowMs = 1016L)
         assertTrue(engine.zoom > 1.5f)
     }
 
@@ -523,7 +581,7 @@ class TouchInputEngineTest {
 
         // Zoomed frame (2x): pushing against the keyboard top inset triggers 8px edge-pan.
         engine.onSecondPointerDown(300f, 400f, 700f, 400f, 1000L)
-        engine.onTwoFingerMove(100f, 400f, 900f, 400f, 1000, 800, 1000, 800)
+        engine.onTwoFingerMove(100f, 400f, 900f, 400f, 1000, 800, 1000, 800, nowMs = 1016L)
         engine.onTwoFingerUp(1050L)
         val vp = requireNotNull(engine.computeViewport(1000, 800, 1000, 800))
         // Viewport top=-400, height=1600 -> y=480 in screen space is normalized (480+400)/1600 = 0.55.

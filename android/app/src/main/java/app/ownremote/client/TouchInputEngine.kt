@@ -70,6 +70,7 @@ internal class TouchInputEngine(
     private val edgeMarginPx: Float,
     private val pointerTapSlopPx: Float = tapSlopPx,
     private val pointerPanMarginPx: Float = 8f,
+    private val density: Float = 1f,
 ) {
     var mode: TouchMode = TouchMode.TOUCHPAD
         private set
@@ -101,8 +102,9 @@ internal class TouchInputEngine(
     private val pointerHoldSlopPx = (pointerTapSlopPx.toInt() / 2).toFloat()
     private var pointerHoldCanceled = false
     private var twoFingerActive = false
-    private var twoFingerMoved = false
     private var twoFingerTapStartedAt: Long? = null
+    private var twoFingerMoveStartedAt: Long? = null
+    private var twoFingerScreenEdgePx = 0
     private enum class TwoFingerIntent { PINCH, PAN, WHEEL }
     private var twoFingerIntent: TwoFingerIntent? = null
     private var downX = 0f
@@ -279,7 +281,6 @@ internal class TouchInputEngine(
         if (activePointer || twoFingerActive) out.addAll(onCancel())
         longPressFired = false
         twoFingerActive = false
-        twoFingerMoved = false
         twoFingerTapStartedAt = null
         twoFingerIntent = null
         downX = x
@@ -532,7 +533,6 @@ internal class TouchInputEngine(
         moved = false
         pointerHoldCanceled = false
         twoFingerActive = false
-        twoFingerMoved = false
         twoFingerTapStartedAt = null
         twoFingerIntent = null
         longPressFired = false
@@ -541,7 +541,7 @@ internal class TouchInputEngine(
         return out
     }
 
-    fun onSecondPointerDown(x1: Float, y1: Float, x2: Float, y2: Float, nowMs: Long): List<PointerAction> {
+    fun onSecondPointerDown(x1: Float, y1: Float, x2: Float, y2: Float, nowMs: Long, screenEdgePx: Int = 0): List<PointerAction> {
         twoFingerTapStartedAt = nowMs.takeUnless {
             moved || dragging || rightHolding || longPressFired || (mode == TouchMode.TOUCHPAD && pointerHoldCanceled)
         }
@@ -561,7 +561,8 @@ internal class TouchInputEngine(
         }
         activePointer = false
         twoFingerActive = true
-        twoFingerMoved = false
+        twoFingerMoveStartedAt = null
+        twoFingerScreenEdgePx = screenEdgePx
         twoFingerIntent = null
         longPressFired = false
         lastTwoX1 = x1
@@ -581,6 +582,8 @@ internal class TouchInputEngine(
         viewHeight: Int,
         frameWidth: Int,
         frameHeight: Int,
+        nowMs: Long,
+        allowRemoteScroll: Boolean = true,
     ): List<PointerAction> {
         if (!twoFingerActive) return emptyList()
         val dx1 = x1 - lastTwoX1
@@ -591,35 +594,44 @@ internal class TouchInputEngine(
         val dy = (dy1 + dy2) / 2f
         val dist = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat().coerceAtLeast(1f)
         val scaleRatio = dist / lastTwoDist
-        val distDelta = abs(dist - lastTwoDist)
-        val movement = hypot(dx.toDouble(), dy.toDouble())
-
-        val tapSlop = if (mode == TouchMode.TOUCHPAD) pointerHoldSlopPx else tapSlopPx
-        if (maxOf(abs(dx1), abs(dy1), abs(dx2), abs(dy2)) > tapSlop) twoFingerTapStartedAt = null
-        if (!twoFingerMoved && movement < tapSlopPx * 0.7f && distDelta < tapSlopPx * 0.8f) {
-            return emptyList()
+        val intent = twoFingerIntent ?: run {
+            // UU 4.49 P.h.h filters initial jitter and a staggered start
+            // before using a 60-degree boundary between the two motion vectors.
+            val first = hypot(dx1.toDouble(), dy1.toDouble())
+            val second = hypot(dx2.toDouble(), dy2.toDouble())
+            val shorterMove = min(first, second)
+            val longerMove = max(first, second)
+            val tapSlop = if (mode == TouchMode.TOUCHPAD) pointerHoldSlopPx else tapSlopPx
+            if (longerMove > tapSlop) twoFingerTapStartedAt = null
+            val started = twoFingerMoveStartedAt ?: nowMs.also { twoFingerMoveStartedAt = it }
+            val elapsed = nowMs - started
+            if (longerMove < pointerTapSlopPx && elapsed < 50) return emptyList()
+            val smallMovePx = (2 * density).roundToInt()
+            val singleFingerMovePx = (8 * density).roundToInt()
+            val screenEdge = twoFingerScreenEdgePx.takeIf { it > 0 } ?: min(viewWidth, viewHeight)
+            if (shorterMove < smallMovePx && longerMove < screenEdge / 5f && elapsed < 500) return emptyList()
+            val parallel = (dx1 * dx2 + dy1 * dy2) >= first * second * 0.5
+            when {
+                shorterMove >= smallMovePx && parallel ->
+                    if (!allowRemoteScroll || zoom != 1f || fitMode == DisplayFitMode.FILL) TwoFingerIntent.PAN
+                    else TwoFingerIntent.WHEEL
+                shorterMove >= smallMovePx || longerMove >= singleFingerMovePx -> TwoFingerIntent.PINCH
+                else -> return emptyList()
+            }
         }
-        twoFingerMoved = true
+        twoFingerIntent = intent
+        twoFingerTapStartedAt = null
         lastTwoX1 = x1
         lastTwoY1 = y1
         lastTwoX2 = x2
         lastTwoY2 = y2
         lastTwoDist = dist
 
-        val intent = twoFingerIntent ?: run {
-            when {
-                abs(scaleRatio - 1f) > 0.025f && distDelta > movement * 0.6f -> TwoFingerIntent.PINCH
-                zoom > 1.05f || fitMode == DisplayFitMode.FILL -> TwoFingerIntent.PAN
-                else -> TwoFingerIntent.WHEEL
-            }
-        }
-        if (mode == TouchMode.TOUCHPAD) twoFingerIntent = intent
-
         when (intent) {
             TwoFingerIntent.PINCH -> {
                 // Keep the content beneath the pinch focus at the same screen position.
                 val nextZoom = zoom * scaleRatio
-                if (nextZoom !in 0.8f..6f) return emptyList()
+                if (nextZoom !in 0.8f..6f || nextZoom == zoom) return emptyList()
                 val focusX = (x1 + x2) / 2f - viewWidth / 2f
                 val focusY = (y1 + y2) / 2f - viewHeight / 2f - keyboardShiftY
                 panX = (panX - focusX) * scaleRatio + focusX
@@ -660,9 +672,8 @@ internal class TouchInputEngine(
 
     fun onTwoFingerUp(nowMs: Long): List<PointerAction> {
         if (!twoFingerActive) return emptyList()
-        val wasTap = !twoFingerMoved && twoFingerTapStartedAt?.let { nowMs - it in 0L until 300L } == true
+        val wasTap = twoFingerTapStartedAt?.let { nowMs - it in 0L until 300L } == true
         twoFingerActive = false
-        twoFingerMoved = false
         twoFingerTapStartedAt = null
         twoFingerIntent = null
         return if (wasTap) rightClickAtCursor() else emptyList()

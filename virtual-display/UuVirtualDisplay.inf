@@ -1,0 +1,88 @@
+; Derived from Microsoft IddSampleDriver.inf under the Microsoft Public License.
+
+[Version]
+Signature = "$Windows NT$"
+Class = Display
+ClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}
+ClassVer = 2.0
+Provider = %Manufacturer%
+CatalogFile = UuVirtualDisplay.cat
+DriverVer = 11/26/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%Manufacturer% = Models,NTamd64.10.0...19045,NTamd64.10.0...22000
+
+[Models.NTamd64.10.0...19045]
+%AdapterName% = AdapterWin10,UURemoteVirtualDisplay
+
+[Models.NTamd64.10.0...22000]
+%AdapterName% = AdapterWin11,UURemoteVirtualDisplay
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+UuVirtualDisplay.dll = 1
+
+[DestinationDirs]
+DriverFiles = 13
+
+[DriverFiles]
+UuVirtualDisplay.dll
+
+[AdapterWin10.NT]
+CopyFiles = DriverFiles
+
+[AdapterWin10.NT.HW]
+AddReg = AdapterHardware
+
+[AdapterWin10.NT.Services]
+AddService = WUDFRd,0x000001FA,ReflectorService
+
+[AdapterWin10.NT.Wdf]
+UmdfService = UuVirtualDisplay,DriverService
+UmdfServiceOrder = UuVirtualDisplay
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[AdapterWin11.NT]
+Include = WUDFRD.inf
+Needs = WUDFRD.NT
+CopyFiles = DriverFiles
+
+[AdapterWin11.NT.HW]
+Include = WUDFRD.inf
+Needs = WUDFRD.NT.HW
+AddReg = AdapterHardware
+
+[AdapterWin11.NT.Services]
+Include = WUDFRD.inf
+Needs = WUDFRD.NT.Services
+
+[AdapterWin11.NT.Wdf]
+UmdfService = UuVirtualDisplay,DriverService
+UmdfServiceOrder = UuVirtualDisplay
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[AdapterHardware]
+HKR,,UpperFilters,0x00010000,"IndirectKmd"
+HKR,"WUDF",DeviceGroupId,0x00000000,"UuRemoteVirtualDisplayGroup"
+HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)"
+
+[DriverService]
+UmdfLibraryVersion = $UMDFVERSION$
+ServiceBinary = %13%\UuVirtualDisplay.dll
+UmdfExtensions = IddCx0102
+
+[ReflectorService]
+DisplayName = %ReflectorName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[Strings]
+Manufacturer = "UU Remote Personal"
+AdapterName = "UU Remote Virtual Display Adapter"
+DiskName = "UU Remote Virtual Display Driver"
+ReflectorName = "Windows Driver Foundation - User-mode Driver Framework Reflector"

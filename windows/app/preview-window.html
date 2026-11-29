@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'">
+  <title>远程副屏</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="preview-window.css">
+</head>
+<body>
+  <header>
+    <h1 id="preview-window-label">远程副屏</h1>
+    <p id="preview-window-status" role="status">等待副屏画面</p>
+    <div class="controls">
+      <button id="preview-window-pin" type="button" aria-pressed="false">置顶</button>
+      <label for="preview-window-opacity">透明度</label>
+      <input id="preview-window-opacity" type="range" min="20" max="100" step="5" value="100">
+      <button id="preview-window-return" type="button">返回并排</button>
+    </div>
+  </header>
+  <video id="preview-window-video" tabindex="0" aria-labelledby="preview-window-label" autoplay playsinline muted></video>
+</body>
+</html>

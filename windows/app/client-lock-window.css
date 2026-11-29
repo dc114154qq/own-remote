@@ -1,0 +1,31 @@
+main {
+  width: min(480px, 100%);
+  padding: 24px;
+}
+
+h1 {
+  margin-bottom: 10px;
+  font-size: 21px;
+}
+
+#client-lock-hint {
+  min-height: 18px;
+  margin-bottom: 16px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+#client-lock-form input[type="password"] {
+  width: 100%;
+  margin-top: 5px;
+}
+
+#client-lock-error {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+#client-lock-actions {
+  margin-top: 14px;
+}

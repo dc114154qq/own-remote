@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'">
+  <title>拖入发送文件</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #141c2b; color: #e2e8f0; font: 13px "Microsoft YaHei UI", sans-serif; user-select: none; overflow: hidden; }
+    #drop-box { box-sizing: border-box; height: 100%; border: 2px dashed #4a78c2; border-radius: 10px; margin: 6px; padding: 10px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 6px; -webkit-app-region: drag; }
+    #drop-box.active { border-color: #7fc1ff; background: #1c2b45; }
+    #drop-status { font-size: 12px; color: #94a3b8; }
+    button { -webkit-app-region: no-drag; background: #26354d; color: #e2e8f0; border: 1px solid #47628a; border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  </style>
+  <script src="host-drop-window.js" defer></script>
+</head>
+<body>
+  <div id="drop-box">
+    <strong>拖入本机文件发送</strong>
+    <span id="drop-status">拖放文件到此处，经本机确认后发给远程设备</span>
+    <button id="close-drop" type="button">关闭</button>
+  </div>
+</body>
+</html>

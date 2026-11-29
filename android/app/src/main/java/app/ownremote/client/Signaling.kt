@@ -1,0 +1,156 @@
+package app.ownremote.client
+
+import android.os.Handler
+import android.os.Looper
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+import java.io.IOException
+import java.net.ProtocolException
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
+
+internal fun parseOrigin(value: String): String {
+    val url = value.trim().toHttpUrl()
+    require(url.isHttps && url.username.isEmpty() && url.password.isEmpty())
+    require(url.encodedPath == "/" && url.query == null && url.fragment == null)
+    return url.toString().removeSuffix("/")
+}
+
+internal class Signaling(
+    private val identity: DeviceIdentity,
+    private val onEvent: (JSONObject) -> Unit,
+    private val onClosed: (recoverable: Boolean) -> Unit,
+) {
+    private val main = Handler(Looper.getMainLooper())
+    private var http: OkHttpClient = buildHttpClient(identity.savedSignalProxy())
+    private var socket: WebSocket? = null
+    var ready = false
+        private set
+
+    private fun buildHttpClient(config: SignalProxyConfig): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+        return SignalProxyRouting.applyTo(builder, config).first.build()
+    }
+
+    fun updateProxy(config: SignalProxyConfig) {
+        val oldHttp = http
+        http = buildHttpClient(config)
+        oldHttp.connectionPool.evictAll()
+    }
+
+    fun connect(origin: String) {
+        stop()
+        val endpoint = parseOrigin(origin)
+        val request = Request.Builder().url(endpoint + "/v1/ws").build()
+        socket = http.newWebSocket(request, object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (text.length > 96 * 1024) {
+                    webSocket.close(1009, "message too large")
+                    return
+                }
+                main.post {
+                    if (socket !== webSocket) return@post
+                    try {
+                        val event = JSONObject(text)
+                        when (event.getString("type")) {
+                            "challenge" -> {
+                                check(!ready)
+                                val nonce = event.getString("nonce")
+                                require(fromBase64(nonce, 64).size in 16..64)
+                                send(JSONObject()
+                                    .put("type", "auth")
+                                    .put("id", identity.id)
+                                    .put("signature", identity.sign("uu-auth-v1\n$nonce")))
+                            }
+                            "ready" -> {
+                                ready = true
+                                onEvent(event)
+                            }
+                            else -> if (ready || event.optString("type") == "error") onEvent(event)
+                        }
+                    } catch (_: Exception) {
+                        webSocket.close(1008, "invalid message")
+                    }
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, null)
+                disconnected(webSocket, code == 1012 || code == 1013)
+            }
+
+            override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
+                val recoverable = error is IOException && error !is SSLException && error !is ProtocolException &&
+                    (response == null || response.code in setOf(502, 503, 504))
+                response?.close()
+                disconnected(webSocket, recoverable)
+            }
+        })
+    }
+
+    private fun disconnected(webSocket: WebSocket, recoverable: Boolean) {
+        main.post {
+            if (socket !== webSocket) return@post
+            socket = null
+            ready = false
+            onClosed(recoverable)
+        }
+    }
+
+    fun enroll(origin: String, name: String, token: String, result: (Boolean) -> Unit): Call {
+        val endpoint = parseOrigin(origin)
+        val requestBody = JSONObject().put("id", identity.id).put("name", name).put("token", token)
+        val request = Request.Builder().url(endpoint + "/v1/enroll")
+            .post(requestBody.toString().toRequestBody("application/json".toMediaType())).build()
+        return http.newCall(request).also { call ->
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, error: IOException) {
+                    main.post { if (!call.isCanceled()) result(false) }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val success = response.use { it.isSuccessful }
+                    main.post { if (!call.isCanceled()) result(success) }
+                }
+            })
+        }
+    }
+
+    fun send(value: JSONObject): Boolean = socket?.send(value.toString()) == true
+
+    fun relay(peer: String, kind: String, session: String, body: JSONObject): Boolean {
+        require(ready)
+        val encoded = base64(body.toString().toByteArray(Charsets.UTF_8))
+        val message = JSONObject().put("kind", kind).put("session", session).put("body", encoded)
+            .put("signature", identity.sign(signalText(identity.id, peer, kind, session, encoded)))
+        return send(JSONObject().put("type", "send").put("to", peer).put("message", message))
+    }
+
+    fun stop() {
+        val current = socket
+        socket = null
+        ready = false
+        current?.close(1000, null)
+    }
+
+    fun shutDown() {
+        stop()
+        http.dispatcher.cancelAll()
+        http.connectionPool.evictAll()
+    }
+}

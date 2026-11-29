@@ -1,0 +1,20 @@
+[Unit]
+Description=Renew UU Remote TLS certificates
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+StateDirectory=uu-acme
+StateDirectoryMode=0700
+LogsDirectory=uu-acme
+LogsDirectoryMode=0700
+EnvironmentFile=/etc/uu-remote/deployment.env
+ExecStart=/usr/bin/certbot renew --quiet --non-interactive --http-01-address ${PUBLIC_IPV4} --config-dir /etc/uu-remote/acme --work-dir /var/lib/uu-acme --logs-dir /var/log/uu-acme --no-directory-hooks --deploy-hook /usr/local/lib/uu-remote/publish-certificate.sh
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_CHOWN
+ProtectSystem=strict
+ReadWritePaths=/etc/uu-remote
+ProtectHome=true
+PrivateTmp=true

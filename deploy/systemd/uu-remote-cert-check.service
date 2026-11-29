@@ -1,0 +1,10 @@
+[Unit]
+Description=Check UU Remote TLS certificate lifetimes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/uu-remote/check-certificates.sh
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

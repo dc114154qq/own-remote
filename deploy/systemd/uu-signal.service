@@ -1,0 +1,33 @@
+[Unit]
+Description=UU Remote private device signaling
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=uu-signal
+Group=uu-signal
+StateDirectory=uu-signal
+StateDirectoryMode=0700
+UMask=0077
+Environment=GOMEMLIMIT=96MiB
+EnvironmentFile=/etc/uu-remote/deployment.env
+ExecStart=/usr/local/lib/uu-remote/uu-signal -listen 0.0.0.0:9443 -db /var/lib/uu-signal/signaling.sqlite3 -tls-cert /etc/uu-remote/tls/signal/current/fullchain.pem -tls-key /etc/uu-remote/tls/signal/current/privkey.pem -turn-host ${TURN_HOST} -turn-secret-file /etc/uu-remote/signal-turn-secret
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=192M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

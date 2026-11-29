@@ -1,0 +1,352 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const path = require('node:path');
+const { PassThrough } = require('node:stream');
+const { setImmediate } = require('node:timers/promises');
+const test = require('node:test');
+const vm = require('node:vm');
+const { encodeRgbaPng, frameTexture, nativeCursor, nativeCursorBitmap, openNativeCapture } = require('../app/native-capture');
+const { sameScreenMode } = require('../app/screen-modes');
+
+const size = { width: 1920, height: 1080 };
+const ready = { type: 'ready', x: -1920, y: 0, ...size };
+const packet = { type: 'frame', slot: 0, sequence: 1, ...size, timestampUs: 2000, ntHandle: '000000000000012c' };
+
+test('the signed answer and UDP startup do not wait for native capture configuration or a texture', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
+  const functions = source.slice(source.indexOf('function syncHostCursor('), source.indexOf('async function restoreHostVideo(')) +
+    source.slice(source.indexOf('async function openHostNativeCapture('), source.indexOf('async function applyHostScreenMode(')) +
+    source.slice(source.indexOf('async function startHost('), source.indexOf('const events = {'));
+  for (const outcome of ['silent', 'audio', 'failed', 'obsolete-display']) {
+    const audioRequested = outcome !== 'silent';
+    const video = { kind: 'video', readyState: 'live', stop() { this.readyState = 'ended'; } };
+    const audio = { kind: 'audio', addEventListener() {} };
+    const native = { kind: 'video', readyState: 'live' };
+    const tracks = new Set(audioRequested ? [video, audio] : [video]);
+    const stream = {
+      getTracks: () => [...tracks], getAudioTracks: () => [...tracks].filter((track) => track.kind === 'audio'),
+      addTrack: (track) => tracks.add(track), removeTrack: (track) => tracks.delete(track),
+    };
+    const sender = { track: null, async replaceTrack(track) { this.track = track; } };
+    const transceiver = { receiver: { track: video }, sender };
+    const stopped = [];
+    let answerSent = false;
+    let firstFrame;
+    let cursorStarted = false;
+    let watchdog = false;
+    const nativeReady = new Promise((resolve) => { firstFrame = resolve; });
+    const requests = [];
+    const call = { id: 'direct-session', restartCount: 0, directPathVerified: false, channel: { readyState: 'open' },
+      rtc: {
+        async setRemoteDescription() {}, getTransceivers: () => [transceiver],
+        addTrack(track) { return track === video ? Object.assign(sender, { track }) : { track }; },
+        async createAnswer() { return { type: 'answer', sdp: 'answer' }; },
+        async setLocalDescription(description) { this.localDescription = description; },
+      },
+    };
+    const sandbox = {
+      current: call, createCall: () => call, routeAllowed: (value) => value.directPathVerified, sameScreenMode,
+      clearDeviceShortcut() {}, noteDescriptionCandidates() {}, async flushIncoming() {}, watchHostVideoTrack() {},
+      sendHostDisplays() {}, configureStartupQuality: async () => {}, setHostEncoding: async () => {},
+      startupVideoQuality() {}, autoQuality: {}, directTimeout: 2500, armRecoveryDeadline() { watchdog = true; },
+      maxPreviewSlots: 4, tuneVideoSdp: (sdp) => sdp, preferHardwareVideoCodecs() {},
+      $: () => ({ srcObject: { getVideoTracks: () => [native] } }),
+      setupHostCursor(value) {
+        value.hostCursorChannel = { readyState: 'open' };
+        value.hostCursor = { start() { cursorStarted = true; }, stop() {} };
+      },
+      async acquireCapture(_call, withAudio) { assert.equal(withAudio, audioRequested); return stream; },
+      async publish(_call, kind) {
+        assert.equal(kind, 'answer');
+        assert.equal(sender.track, video);
+        assert.equal(call.hostAudioTrack, audioRequested ? audio : undefined);
+        answerSent = true;
+        return { cursorOverlay: true };
+      },
+      api: {
+        close() { assert.fail('Failure to upgrade the capture must leave the session open'); },
+        startNativeCapture(id, display) { requests.push([id, display]); return nativeReady; },
+        watchNativeCursor: () => true,
+        async stopNativeCapture(_id, token) { stopped.push(token); },
+      },
+    };
+    const { startHost, syncHostCursor } = vm.runInNewContext(`${functions}\n({ startHost, syncHostCursor })`, sandbox);
+    await startHost({ id: call.id, display: 'primary', sdp: 'offer', audioRequested, cursorOffer: true });
+    assert.equal(answerSent, true);
+    assert.equal(watchdog, true);
+    assert.equal(call.descriptionApplied, true);
+    assert.deepEqual(requests, []);
+    call.directPathVerified = true;
+    syncHostCursor(call);
+    await setImmediate();
+    assert.deepEqual(requests, [[call.id, 'primary']]);
+    assert.equal(sender.track, video);
+    assert.equal(cursorStarted, false);
+    if (outcome === 'obsolete-display') call.displayId = 'secondary';
+    firstFrame(outcome === 'failed' ? null : { token: 'native', size });
+    await setImmediate();
+    const upgraded = outcome === 'silent' || outcome === 'audio';
+    assert.equal(sender.track, upgraded ? native : video, outcome);
+    assert.equal(cursorStarted, upgraded, outcome);
+    assert.equal(video.readyState, upgraded ? 'ended' : 'live', outcome);
+    assert.equal(tracks.has(audio), audioRequested);
+    assert.deepEqual(stopped, outcome === 'obsolete-display' ? ['native'] : []);
+  }
+});
+
+test('switching the capture source reuses the cursor channel and retains the approved fallback if the replacement is unusable', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
+  const functions = source.slice(source.indexOf('function closeHostNativeCapture('), source.indexOf('async function restoreHostVideo(')) +
+    source.slice(source.indexOf('async function openHostNativeCapture('), source.indexOf('async function applyHostScreenMode('));
+  for (const failure of [null, 'wrong-size', 'replace-rejected', 'restart']) {
+    const stopped = [];
+    const fallback = { readyState: 'live', stop: () => stopped.push('fallback') };
+    const native = { readyState: 'live' };
+    const tracks = new Set([fallback]);
+    const channel = { readyState: 'open' };
+    const call = {
+      id: 'shared-room', displayId: 'secondary', restartCount: 0, cursorNegotiated: true,
+      hostCursorChannel: channel, hostCursor: { stop() {} },
+      local: { addTrack: (track) => tracks.add(track), removeTrack: (track) => tracks.delete(track) },
+      videoSender: { track: fallback, async replaceTrack(track) {
+        if (track === native && failure === 'replace-rejected') throw Error('Cannot use track');
+        this.track = track;
+        if (track === native && failure === 'restart') call.restartCount++;
+      } }
+    };
+    const select = vm.runInNewContext(functions + '\nselectNativeHostTrack', {
+      current: call, routeAllowed: () => true, sameScreenMode,
+      $: () => ({ srcObject: { getVideoTracks: () => [native] } }),
+      setupHostCursor() { assert.fail('The negotiated cursor data channel must be reused'); },
+      api: {
+        async startNativeCapture(id, display) {
+          assert.equal(id, call.id);
+          assert.equal(display, 'secondary');
+          return { token: 'new-capture', size: failure === 'wrong-size' ? { width: 1280, height: 720 } : size };
+        },
+        watchNativeCursor: () => true,
+        async stopNativeCapture(_id, token) { stopped.push(token); }
+      }
+    });
+    await select(call, fallback, size);
+    const selected = failure === null ? native : fallback;
+    assert.equal(call.hostCursorChannel, channel);
+    assert.equal(call.videoSender.track, selected, failure);
+    assert.deepEqual([...tracks], [selected], failure);
+    assert.deepEqual(stopped, [failure === null ? 'fallback' : 'new-capture'], failure);
+    assert.equal(call.nativeCapture?.track, failure === null ? native : undefined, failure);
+  }
+});
+
+function fixture(maxFps) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  const commands = [];
+  const imports = [];
+  const send = [];
+  const cursors = [];
+  let args;
+  let failures = 0;
+  let allowed = true;
+  child.stdin.on('data', (line) => commands.push(line.toString()));
+  const worker = openNativeCapture({
+    binary: 'capture.exe',
+    maxFps,
+    bounds: { x: -1920, y: 0, ...size },
+    target: { frame: {}, token: 'guard' },
+    start: (_binary, options) => { args = options; return child; },
+    sharedTexture: {
+      importSharedTexture({ textureInfo, allReferencesReleased }) {
+        const item = { textureInfo, allReferencesReleased, released: false };
+        imports.push(item);
+        return { release: () => { item.released = true; } };
+      },
+      sendSharedTexture(options, token) {
+        return new Promise((resolve) => send.push({ options, token, resolve }));
+      }
+    },
+    available: () => allowed,
+    failed: () => { failures++; },
+    cursorChanged: (cursor) => cursors.push(cursor)
+  });
+  const emit = (...values) => child.stdout.write(values.map((value) => JSON.stringify(value)).join('\n') + '\n');
+  return { child, commands, imports, send, cursors, worker, emit, args,
+    failures: () => failures, revoke: () => { allowed = false; } };
+}
+
+test('capture starts at its session cap and accepts distinct supported rates only while authorized', () => {
+  const automatic = fixture();
+  assert.deepEqual(automatic.args.slice(-2), ['--max-fps', '60']);
+  automatic.worker.stop();
+  const f = fixture(144);
+  assert.deepEqual(f.args.slice(-2), ['--max-fps', '144']);
+  for (const invalid of [0, 29, 145, '60']) assert.equal(f.worker.setFrameRate(invalid), false);
+  assert.equal(f.worker.setFrameRate(30), true);
+  assert.equal(f.worker.setFrameRate(30), true);
+  assert.equal(f.worker.setFrameRate(120), true);
+  f.revoke();
+  assert.equal(f.worker.setFrameRate(90), false);
+  f.worker.stop();
+  assert.equal(f.worker.setFrameRate(144), false);
+  assert.deepEqual(f.commands, ['fps 30\n', 'fps 120\n', 'stop\n']);
+});
+
+test('verifies exact monitor dimensions, sequence and native handle encoding', () => {
+  const info = frameTexture(packet, size, 0, 0);
+  assert.equal(info.handle.ntHandle.readBigUInt64LE(), 0x12cn);
+  assert.equal(info.pixelFormat, 'bgra');
+  assert.equal(frameTexture({ ...packet, width: 1919 }, size, 0, 0), null);
+  assert.equal(frameTexture({ ...packet, slot: 3 }, size, 0, 0), null);
+  assert.equal(frameTexture({ ...packet, ntHandle: '0000000000000000' }, size, 0, 0), null);
+  assert.equal(frameTexture(packet, size, 1, 0), null);
+  assert.equal(frameTexture(packet, size, 0, 2000), null);
+});
+
+test('transfers the newest waiting frame and acknowledges borrowed slots only after final release', async () => {
+  const f = fixture();
+  assert.equal(f.worker.capturing(), false);
+  f.emit(ready);
+  assert.equal(await f.worker.configured, true);
+  assert.equal(f.worker.capturing(), true);
+  assert.equal(f.worker.usable(), false);
+  f.emit(packet);
+  await setImmediate();
+  assert.equal(f.send[0].token, 'guard');
+  assert.equal(f.worker.usable(), false);
+  f.emit({ ...packet, slot: 1, sequence: 2, timestampUs: 2200 });
+  assert.deepEqual(f.commands, []);
+  f.emit({ ...packet, slot: 2, sequence: 3, timestampUs: 2400 });
+  assert.deepEqual(f.commands, ['ack 1 2\n']);
+  assert.equal(f.imports.length, 1);
+  f.send[0].resolve();
+  assert.equal(await f.worker.started, true);
+  await setImmediate();
+  assert.equal(f.worker.usable(), true);
+  assert.equal(f.imports[0].released, true);
+  assert.deepEqual(f.imports.map(({ textureInfo }) => textureInfo.timestamp), [2000, 2400]);
+  assert.deepEqual(f.commands, ['ack 1 2\n']);
+  f.imports[0].allReferencesReleased();
+  f.send[1].resolve();
+  await setImmediate();
+  f.imports[1].allReferencesReleased();
+  assert.deepEqual(f.commands, ['ack 1 2\n', 'ack 0 1\n', 'ack 2 3\n']);
+  f.worker.stop();
+  assert.equal(f.worker.capturing(), false);
+  assert.equal(f.failures(), 0);
+});
+
+test('starts with the newest frame in a read batch and discards pending work on revocation', async () => {
+  const f = fixture();
+  f.emit(ready, packet, { ...packet, slot: 1, sequence: 2, timestampUs: 2200 });
+  assert.deepEqual(f.imports.map(({ textureInfo }) => textureInfo.timestamp), [2200]);
+  assert.deepEqual(f.commands, ['ack 0 1\n']);
+  f.emit({ ...packet, slot: 2, sequence: 3, timestampUs: 2400 });
+  f.revoke();
+  f.send[0].resolve();
+  assert.equal(await f.worker.started, false);
+  assert.equal(f.worker.usable(), false);
+  assert.equal(f.send.length, 1);
+  assert.equal(f.imports[0].released, true);
+  assert.equal(f.failures(), 1);
+  assert.deepEqual(f.commands, ['ack 0 1\n', 'stop\n']);
+});
+
+test('halts unauthorized transfers, rejects slot reuse and suppresses unchanged cursor samples', async () => {
+  const revoked = fixture();
+  revoked.emit(ready);
+  revoked.revoke();
+  revoked.emit(packet);
+  assert.equal(await revoked.worker.started, false);
+  assert.equal(revoked.imports.length, 0);
+  assert.equal(revoked.failures(), 1);
+
+  const reused = fixture();
+  reused.emit(ready);
+  reused.emit({ type: 'cursor', visible: false });
+  reused.emit({ type: 'cursor', visible: false });
+  assert.deepEqual(reused.cursors, [{ visible: false }]);
+  reused.emit(packet);
+  await setImmediate();
+  reused.emit({ ...packet, sequence: 2, timestampUs: 2250 });
+  assert.equal(await reused.worker.started, false);
+  reused.send[0].resolve();
+  await setImmediate();
+  assert.equal(reused.failures(), 1);
+  assert.equal(reused.imports[0].released, true);
+});
+
+test('rejects a monitor with equal dimensions at the wrong desktop position', async () => {
+  const f = fixture();
+  f.emit({ ...ready, x: 0 });
+  f.emit(packet);
+  assert.equal(await f.worker.configured, false);
+  assert.equal(await f.worker.started, false);
+  assert.equal(f.imports.length, 0);
+});
+
+test('encodes custom cursor RGBA bitmaps to PNG and validates bitmapId fields', async () => {
+  const rgba = Buffer.from([
+    255, 0, 0, 255, 0, 255, 0, 255,
+    0, 0, 255, 255, 255, 255, 255, 128
+  ]);
+  const png = encodeRgbaPng(2, 2, rgba);
+  assert.ok(png);
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  const parsed = nativeCursorBitmap({
+    type: 'cursor-bitmap', id: '0123456789abcdef', width: 2, height: 2, hotspotX: 1, hotspotY: 0,
+    rgba: rgba.toString('base64')
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.id, '0123456789abcdef');
+  assert.ok(parsed.png.startsWith('iVBORw0KGgo'));
+  assert.equal(nativeCursorBitmap({ ...parsed, rgba: 'AA==', width: 2, height: 2 }), null);
+  assert.equal(nativeCursorBitmap({ id: '0123456789abcdef', width: 65, height: 1, hotspotX: 0, hotspotY: 0, rgba: rgba.toString('base64') }), null);
+  assert.equal(nativeCursorBitmap({ id: '0123456789abcdef', width: 2, height: 2, hotspotX: 2, hotspotY: 0, rgba: rgba.toString('base64') }), null);
+
+  assert.deepEqual(nativeCursor({ visible: true, x: 0.25, y: 0.5, shape: 'arrow', bitmapId: '0123456789abcdef' }), {
+    visible: true, x: 0.25, y: 0.5, shape: 'arrow', bitmapId: '0123456789abcdef'
+  });
+  assert.deepEqual(nativeCursor({ visible: false, offScreen: true, shape: 'hand', bitmapId: '0123456789abcdef' }), {
+    visible: false, offScreen: true, shape: 'hand', bitmapId: '0123456789abcdef'
+  });
+  assert.deepEqual(nativeCursor({ visible: false }), { visible: false });
+  assert.equal(nativeCursor({ visible: false, offScreen: true, shape: 'arrow', bitmapId: 'bad-id' }), null);
+  assert.equal(nativeCursor({ visible: true, x: 0.25, y: 0.5, shape: 'arrow', bitmapId: 'bad-id' }), null);
+
+  const bitmaps = [];
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  const cursors = [];
+  let failures = 0;
+  const worker = openNativeCapture({
+    binary: 'capture.exe',
+    bounds: { x: -1920, y: 0, ...size },
+    target: { frame: {}, token: 'guard' },
+    start: () => child,
+    sharedTexture: { importSharedTexture: () => ({ release() {} }), sendSharedTexture: async () => {} },
+    available: () => true,
+    failed: () => { failures++; },
+    cursorChanged: (cursor) => cursors.push(cursor),
+    bitmapReady: (bitmap) => bitmaps.push(bitmap)
+  });
+  child.stdout.write(JSON.stringify({ ...ready, hdrDisplay: true, bitsPerColor: 10 }) + '\n');
+  assert.deepEqual(worker.displayColor(), { hdrDisplay: true, bitsPerColor: 10 });
+  child.stdout.write(JSON.stringify({
+    type: 'cursor-bitmap', id: '0123456789abcdef', width: 2, height: 2, hotspotX: 1, hotspotY: 0,
+    rgba: rgba.toString('base64')
+  }) + '\n');
+  child.stdout.write(JSON.stringify({
+    type: 'cursor', visible: true, x: 0.5, y: 0.5, shape: 'arrow', bitmapId: '0123456789abcdef'
+  }) + '\n');
+  assert.equal(failures, 0);
+  assert.equal(bitmaps.length, 1);
+  assert.equal(bitmaps[0].id, '0123456789abcdef');
+  assert.equal(cursors.length, 1);
+  assert.equal(cursors[0].bitmapId, '0123456789abcdef');
+  worker.stop();
+});

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>客户端安全锁</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="client-lock-window.css">
+  <script src="client-lock-window.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1 id="client-lock-title">客户端安全锁</h1>
+    <p id="client-lock-hint" class="muted"></p>
+    <form id="client-lock-form" class="form" autocomplete="off" hidden>
+      <label id="client-lock-current-field" hidden><span id="client-lock-current-label">当前密码</span>
+        <input id="client-lock-password" type="password" autocomplete="off" spellcheck="false" maxlength="128">
+      </label>
+      <label id="client-lock-new-field" hidden><span id="client-lock-new-label">新密码</span>
+        <input id="client-lock-new-password" type="password" autocomplete="off" spellcheck="false" maxlength="128">
+      </label>
+      <label id="client-lock-confirm-field" hidden>确认密码
+        <input id="client-lock-confirm-password" type="password" autocomplete="off" spellcheck="false" maxlength="128">
+      </label>
+      <label id="client-lock-auto-field" class="restore-host" hidden>
+        <input id="client-lock-auto" type="checkbox"> 启动时自动锁定客户端
+      </label>
+    </form>
+    <p id="client-lock-error" class="error" role="alert" hidden></p>
+    <div class="controls" id="client-lock-actions">
+      <button id="client-lock-submit" form="client-lock-form" type="submit" hidden>保存</button>
+      <button id="client-lock-cancel" type="button">取消</button>
+    </div>
+  </main>
+</body>
+</html>

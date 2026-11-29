@@ -1,0 +1,48 @@
+body {
+  display: grid;
+  grid-template-rows: min-content minmax(0, 1fr);
+  height: 100vh;
+  overflow: hidden;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  padding: 6px 12px;
+  border-bottom: 1px solid #263145;
+  background: #171f2e;
+}
+
+#preview-window-label {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#preview-window-status {
+  color: #a6b5cb;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+#preview-window-return {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+#preview-window-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #080b11;
+  touch-action: none;
+}
+
+#preview-window-video:focus {
+  outline-offset: -2px;
+}

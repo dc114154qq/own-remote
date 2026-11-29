@@ -1,0 +1,31 @@
+[Unit]
+Description=UU Remote private TURN relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=uu-coturn
+Group=uu-coturn
+RuntimeDirectory=uu-coturn
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=/bin/sh -ec 'if [ ! -s /run/uu-coturn/turndb ]; then rm -f /run/uu-coturn/turndb.new; /usr/bin/sqlite3 -batch -bail /run/uu-coturn/turndb.new < /usr/share/coturn/schema.sql; mv -Tf /run/uu-coturn/turndb.new /run/uu-coturn/turndb; fi'
+ExecStart=/usr/bin/turnserver -c /etc/uu-remote/turnserver.conf --pidfile /run/uu-coturn/turnserver.pid
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=192M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

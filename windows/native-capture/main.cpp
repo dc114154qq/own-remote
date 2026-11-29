@@ -12,6 +12,7 @@
 #include <winrt/Windows.Graphics.DirectX.h>
 
 #include "frame-pacer.h"
+#include "hdr-to-sdr.h"
 
 #include <algorithm>
 #include <array>
@@ -313,6 +314,7 @@ bool extractCursorBitmap(HCURSOR cursorHandle, CursorBitmap& out) {
 
 struct Slot {
     com_ptr<ID3D11Texture2D> texture;
+    com_ptr<ID3D11RenderTargetView> sdrTarget;
     HANDLE parentHandle = nullptr;
     int64_t sequence = 0;
 };
@@ -461,12 +463,17 @@ private:
         }
         context4_ = context_.as<ID3D11DeviceContext4>();
         check_hresult(device_.as<ID3D11Device5>()->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), fence_.put_void()));
+        if (hdrDisplay_) {
+            hdrToSdr_.initialize(device_.get(), static_cast<UINT>(size_.Width), static_cast<UINT>(size_.Height),
+                                monitorSdrWhiteScale(monitor));
+        }
         for (auto& slot : slots_) initializeSlot(slot);
 
         com_ptr<::IInspectable> inspectable;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(device_.as<IDXGIDevice>().get(), inspectable.put()));
         auto graphicsDevice = inspectable.as<IDirect3DDevice>();
-        pool_ = Direct3D11CaptureFramePool::CreateFreeThreaded(graphicsDevice, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size_);
+        const auto format = hdrDisplay_ ? DirectXPixelFormat::R16G16B16A16Float : DirectXPixelFormat::B8G8R8A8UIntNormalized;
+        pool_ = Direct3D11CaptureFramePool::CreateFreeThreaded(graphicsDevice, format, 2, size_);
         session_ = pool_.CreateCaptureSession(item_);
         auto cursorControl = session_.try_as<IGraphicsCaptureSession2>();
         if (!cursorControl) throw CaptureError{"cursorless-unavailable"};
@@ -636,6 +643,9 @@ private:
         // Electron's BGRA shared-image import uses a non-keyed NT handle.
         description.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
         check_hresult(device_->CreateTexture2D(&description, nullptr, slot.texture.put()));
+        if (hdrDisplay_) {
+            check_hresult(device_->CreateRenderTargetView(slot.texture.get(), nullptr, slot.sdrTarget.put()));
+        }
         Handle local;
         check_hresult(slot.texture.as<IDXGIResource1>()->CreateSharedHandle(
             nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, local.put()));
@@ -665,8 +675,9 @@ private:
         check_hresult(surface->GetInterface(__uuidof(ID3D11Texture2D), source.put_void()));
         D3D11_TEXTURE2D_DESC description{};
         source->GetDesc(&description);
+        const DXGI_FORMAT expectedFormat = hdrDisplay_ ? HdrToSdr::InputFormat : TextureFormat;
         if (description.Width != static_cast<UINT>(size_.Width) || description.Height != static_cast<UINT>(size_.Height) ||
-            description.Format != TextureFormat) throw CaptureError{"capture-format"};
+            description.Format != expectedFormat) throw CaptureError{"capture-format"};
         if (publishFrame(source.get(), timestampUs, true)) framePacer_.published(timestampUs, fps);
     }
 
@@ -695,7 +706,8 @@ private:
         if (index == slots_.size()) return false;
         if (sequence_ > MaxJsInteger) throw CaptureError{"sequence-overflow"};
         auto& slot = slots_[index];
-        context_->CopyResource(slot.texture.get(), source);
+        if (fresh && hdrDisplay_) hdrToSdr_.convert(context_.get(), source, slot.sdrTarget.get());
+        else context_->CopyResource(slot.texture.get(), source);
         const UINT64 fenceValue = static_cast<UINT64>(sequence_);
         check_hresult(context4_->Signal(fence_.get(), fenceValue));
         context_->Flush();
@@ -754,6 +766,7 @@ private:
     com_ptr<ID3D11DeviceContext> context_;
     com_ptr<ID3D11DeviceContext4> context4_;
     com_ptr<ID3D11Fence> fence_;
+    HdrToSdr hdrToSdr_;
     GraphicsCaptureItem item_{nullptr};
     Direct3D11CaptureFramePool pool_{nullptr};
     GraphicsCaptureSession session_{nullptr};

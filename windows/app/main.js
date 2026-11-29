@@ -16,6 +16,7 @@ const { admitIceRestart } = require('./ice-restart');
 const { acceptsSeparateAudio, hasSeparateAudio, receivesAudio, validateAudioMode, matchesAudioOffer, confirmedSeparateAudio } = require('./media-streams');
 const { isTrackpadDelta, TRACKPAD_HISTORY_MAX } = require('./motion-input');
 const { stunServers, requestOptions, postEnrollment, checkSignalHealth } = require('./network');
+const { checkRelease, stagePortableRelease } = require('./app-update');
 const { readProxy, publicProxy, resolveSignalProxy } = require('./signaling-proxy');
 const { getHostMacs, normalizeMac, sendMagicPacket, diagnoseWol } = require('./wol');
 const { canonicalPeer, parseShortcutArguments, shortcutArgument, shortcutFilename, writeDeviceShortcut } = require('./device-shortcut');
@@ -83,6 +84,8 @@ let signalConnectRevision = 0;
 let ready = false;
 let stopping = false;
 let quitting = false;
+let availableUpdate;
+let updating = false;
 let reconnect;
 let allowHosting = false;
 let hostingPaused = false;
@@ -3087,6 +3090,33 @@ function registerBossShortcut() {
 
 function bindIpc() {
   bindClientLockIpc();
+  handleSetting('remote:check-update', async () => {
+    if (updating) throw Error('正在下载更新。');
+    availableUpdate = undefined;
+    const current = app.getVersion();
+    const offer = await checkRelease(current);
+    availableUpdate = offer;
+    return { current, available: offer?.version, canInstall: app.isPackaged };
+  });
+  handleSetting('remote:install-update', async () => {
+    if (!app.isPackaged || !availableUpdate || updating) throw Error('请先检查可安装的更新。');
+    if (active || activeFileSession || controllerRecovery) throw Error('请结束当前远程连接后再更新。');
+    const lockRevision = clientLockRevision;
+    const offer = availableUpdate;
+    updating = true;
+    try {
+      const executable = await stagePortableRelease(path.join(app.getPath('userData'), 'versions'), offer);
+      requireUnlockedSettings(lockRevision);
+      if (active || activeFileSession || controllerRecovery || stopping) throw Error('请结束当前远程连接后再更新。');
+      try {
+        if (app.getLoginItemSettings().openAtLogin) app.setLoginItemSettings({ openAtLogin: true, path: executable });
+      } catch {}
+      app.relaunch({ execPath: executable, args: [] });
+      setImmediate(() => app.quit());
+    } finally {
+      updating = false;
+    }
+  });
   handle('remote:profile', () => {
     let launchAtLogin = false;
     try { launchAtLogin = Boolean(app.getLoginItemSettings().openAtLogin); } catch {}

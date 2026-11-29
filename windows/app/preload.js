@@ -121,6 +121,8 @@ contextBridge.exposeInMainWorld('remote', Object.freeze({
     return ipcRenderer.invoke('remote:native-capture-stop', { id, token });
   },
   profile: () => ipcRenderer.invoke('remote:profile'),
+  checkUpdate: () => ipcRenderer.invoke('remote:check-update'),
+  installUpdate: () => ipcRenderer.invoke('remote:install-update'),
   relayFallback: (enabled) => ipcRenderer.invoke('remote:relay-fallback', enabled),
   turn: (id) => ipcRenderer.invoke('remote:turn', id),
   clientLock: (value) => ipcRenderer.invoke('remote:client-lock', value),

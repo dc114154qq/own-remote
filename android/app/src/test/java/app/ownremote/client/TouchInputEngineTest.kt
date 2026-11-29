@@ -36,18 +36,25 @@ class TouchInputEngineTest {
     }
 
     @Test
-    fun firstPointerMotionUsesTheWholeDeltaAndSmallMotionStillAllowsAClick() {
+    fun firstPointerMotionUsesWholeDeltaWhileTapAndHoldUseSeparateSlop() {
         val engine = TouchInputEngine(tapSlopPx = 10f, edgeMarginPx = 0f)
         engine.touchpadDisplaySize = 1000 to 800
         engine.onDown(100f, 100f, 0L, 1000, 800, 1000, 800)
-        assertEquals(listOf(PointerAction.RelMove(8, 8)), engine.onMove(108f, 108f, 1000, 800, 1000, 800))
+        assertEquals(listOf(PointerAction.RelMove(2, 1)), engine.onMove(102f, 101f, 1000, 800, 1000, 800))
+        assertEquals(listOf(PointerAction.RelMove(6, 7)), engine.onMove(108f, 108f, 1000, 800, 1000, 800))
         assertEquals(listOf(PointerAction.RelMove(4, -8)), engine.onMove(112f, 100f, 1000, 800, 1000, 800))
         assertEquals(listOf(PointerAction.RelMove(6, 0)), engine.onMove(118f, 100f, 1000, 800, 1000, 800))
         assertTrue(engine.onUp(80L).isEmpty())
 
         engine.onDown(100f, 100f, 500L, 1000, 800, 1000, 800)
-        assertEquals(listOf(PointerAction.RelMove(8, 8)), engine.onMove(108f, 108f, 1000, 800, 1000, 800))
-        assertEquals(listOf(PointerAction.RelButton(0, true), PointerAction.RelButton(0, false)), engine.onUp(580L))
+        assertEquals(listOf(PointerAction.RelMove(6, 0)), engine.onMove(106f, 100f, 1000, 800, 1000, 800))
+        assertEquals(listOf(PointerAction.RelMove(-6, 0)), engine.onMove(100f, 100f, 1000, 800, 1000, 800))
+        assertTrue(engine.onLongPress(800L).isEmpty())
+        assertTrue(engine.onUp(920L).isEmpty())
+
+        engine.onDown(100f, 100f, 1000L, 1000, 800, 1000, 800)
+        engine.onMove(110f, 110f, 1000, 800, 1000, 800)
+        assertEquals(listOf(PointerAction.RelButton(0, true), PointerAction.RelButton(0, false)), engine.onUp(1299L))
     }
 
     @Test
@@ -58,10 +65,10 @@ class TouchInputEngineTest {
         engine.onDown(100f, 100f, 1000L, 1000, 800, 1000, 800)
         assertTrue(engine.onUp(1300L).isEmpty())
         engine.onDown(100f, 100f, 2000L, 1000, 800, 1000, 800)
-        assertEquals(listOf(PointerAction.RelMove(2, 0)), engine.onMove(102f, 100f, 1000, 800, 1000, 800))
+        assertEquals(listOf(PointerAction.RelMove(5, 5)), engine.onMove(105f, 105f, 1000, 800, 1000, 800))
         assertTrue(engine.onLongPress(2299L).isEmpty())
         assertEquals(listOf(PointerAction.RelButton(0, true)), engine.onLongPress(2300L))
-        assertEquals(listOf(PointerAction.RelMove(8, 0)), engine.onMove(110f, 100f, 1000, 800, 1000, 800))
+        assertEquals(listOf(PointerAction.RelMove(5, -5)), engine.onMove(110f, 100f, 1000, 800, 1000, 800))
         assertEquals(listOf(PointerAction.RelButton(0, false)), engine.onUp(2600L))
     }
 
@@ -324,12 +331,12 @@ class TouchInputEngineTest {
         assertEquals(PointerAction.RelButton(0, true), click[0])
         assertEquals(PointerAction.RelButton(0, false), click[1])
 
-        // Double tap + drag holds left button in place and moves relatively
+        // A new slide shortly after a click moves the cursor without pressing a button.
         val dd = engine.onDown(500f, 500f, 650L, 2656, 1220, 2560, 1600)
-        assertEquals(listOf(PointerAction.RelButton(0, true)), dd)
+        assertTrue(dd.isEmpty())
         val dragMove = engine.onMove(560f, 520f, 2656, 1220, 2560, 1600)
         assertTrue(dragMove[0] is PointerAction.RelMove)
-        assertEquals(listOf(PointerAction.RelButton(0, false)), engine.onUp(750L))
+        assertTrue(engine.onUp(750L).isEmpty())
 
         // Two-finger tap triggers in-place right click
         engine.onDown(400f, 400f, 990L, 2656, 1220, 2560, 1600)
@@ -373,34 +380,34 @@ class TouchInputEngineTest {
     }
 
     @Test
-    fun cancellationModeChangeAndResetClearTheDoubleTapDragWindow() {
+    fun doubleTapClicksTwiceAndModeChangeReleasesAnExplicitHold() {
         val engine = TouchInputEngine(tapSlopPx = 10f, edgeMarginPx = 0f)
         fun down(time: Long) = engine.onDown(500f, 500f, time, 1000, 1000, 1000, 1000)
         val click = listOf(PointerAction.RelButton(0, true), PointerAction.RelButton(0, false))
         assertTrue(down(100L).isEmpty())
         assertEquals(click, engine.onUp(150L))
-        engine.onCancel()
         assertTrue(down(200L).isEmpty())
         assertEquals(click, engine.onUp(250L))
-        assertEquals(listOf(PointerAction.RelButton(0, true)), down(300L))
+        assertTrue(down(300L).isEmpty())
+        assertEquals(listOf(PointerAction.RelButton(0, true)), engine.onLongPress(600L))
         assertEquals(listOf(PointerAction.RelButton(0, false)), engine.changeMode(TouchMode.DIRECT))
-        assertTrue(engine.onUp(330L).isEmpty())
+        assertTrue(engine.onUp(630L).isEmpty())
         engine.changeMode(TouchMode.TOUCHPAD)
-        assertTrue(down(350L).isEmpty())
-        assertEquals(click, engine.onUp(400L))
+        assertTrue(down(650L).isEmpty())
+        assertEquals(click, engine.onUp(700L))
         engine.reset()
-        assertTrue(down(450L).isEmpty())
+        assertTrue(down(750L).isEmpty())
     }
 
     @Test
-    fun anUnrelatedMoveCannotLeaveAnOldTapArmedForTheNextGesture() {
+    fun movingImmediatelyAfterATapDoesNotStartDrag() {
         val engine = TouchInputEngine(tapSlopPx = 10f, edgeMarginPx = 0f)
         fun down(time: Long) = engine.onDown(500f, 500f, time, 1000, 1000, 1000, 1000)
         assertTrue(down(100L).isEmpty())
         engine.onUp(150L)
-        assertEquals(listOf(PointerAction.RelButton(0, true)), down(200L))
+        assertTrue(down(200L).isEmpty())
         assertEquals(listOf(PointerAction.RelMove(50, 0)), engine.onMove(550f, 500f, 1000, 1000, 1000, 1000))
-        assertEquals(listOf(PointerAction.RelButton(0, false)), engine.onUp(250L))
+        assertTrue(engine.onUp(250L).isEmpty())
         assertTrue(down(280L).isEmpty())
     }
 

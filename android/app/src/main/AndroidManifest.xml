@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <permission android:name="${applicationId}.permission.PICTURE_IN_PICTURE_ACTION" android:protectionLevel="signature" />
     <uses-permission android:name="${applicationId}.permission.PICTURE_IN_PICTURE_ACTION" />
     <application
@@ -21,6 +22,11 @@
         <provider
             android:name=".ClipboardImageProvider"
             android:authorities="${applicationId}.clipboard-images"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <provider
+            android:name=".UpdateApkProvider"
+            android:authorities="${applicationId}.updates"
             android:exported="false"
             android:grantUriPermissions="true" />
         <activity

@@ -32,10 +32,10 @@ go test ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o uu-signal ./cmd/uu-signal
 ```
 
-将 `deploy/` 与下载的 `uu-signal-1.0.0-linux-amd64` 上传到服务器上的同一个部署目录。在该目录执行下方命令。如果使用自己编译的 `uu-signal`，把第一个参数替换为 `./uu-signal`。命令里的公网 IP 和域名都要换成真实部署值。可选用 `sudo ACME_EMAIL=you@example.com bash ...` 指定证书联系邮箱。
+将 `deploy/` 与下载的 `uu-signal-1.0.1-linux-amd64` 上传到服务器上的同一个部署目录。在该目录执行下方命令。如果使用自己编译的 `uu-signal`，把第一个参数替换为 `./uu-signal`。命令里的公网 IP 和域名都要换成真实部署值。可选用 `sudo ACME_EMAIL=you@example.com bash ...` 指定证书联系邮箱。
 
 ```bash
-sudo bash deploy/install-linux.sh ./uu-signal-1.0.0-linux-amd64 203.0.113.10 signal.example.com turn.example.com
+sudo bash deploy/install-linux.sh ./uu-signal-1.0.1-linux-amd64 203.0.113.10 signal.example.com turn.example.com
 ```
 
 脚本安装 coturn 和 Certbot，创建独立的低权限服务账户，生成 TURN 共享密钥，签发证书，并启用信令、中继、自动续期和证书检查。系统需有 `curl`、`openssl`、`iproute2` 与可访问的软件包仓库。脚本发现端口冲突或软件包计划会升级、删除既有依赖时会停止，终端会显示原因。
@@ -70,7 +70,7 @@ sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal revoke -db /var/lib/uu-sign
 
 ```bash
 sudo cp -p /usr/local/lib/uu-remote/uu-signal /usr/local/lib/uu-remote/uu-signal.previous
-sudo install -m 0755 ./uu-signal-1.0.0-linux-amd64 /usr/local/lib/uu-remote/uu-signal.next
+sudo install -m 0755 ./uu-signal-1.0.1-linux-amd64 /usr/local/lib/uu-remote/uu-signal.next
 sudo mv -f /usr/local/lib/uu-remote/uu-signal.next /usr/local/lib/uu-remote/uu-signal
 sudo systemctl restart uu-signal
 curl --fail https://signal.example.com:9443/healthz

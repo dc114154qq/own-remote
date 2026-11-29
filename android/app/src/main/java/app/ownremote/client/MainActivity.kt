@@ -30,6 +30,7 @@ import android.hardware.input.InputManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -38,6 +39,7 @@ import android.os.Looper
 import android.os.PersistableBundle
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Rational
 import android.text.InputType
 import android.text.InputFilter
@@ -83,6 +85,7 @@ import org.webrtc.RemoteVideoDecoderFactory
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
+import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -104,6 +107,10 @@ internal enum class AudioMode(val label: String) {
 open class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val background = Executors.newSingleThreadExecutor()
+    private val updateExecutor = Executors.newSingleThreadExecutor()
+    private val appUpdate by lazy { AndroidAppUpdate() }
+    private var updateBusy = false
+    private var verifiedUpdate: File? = null
     private val preferences by lazy { getSharedPreferences("connections", Context.MODE_PRIVATE) }
     private lateinit var identity: DeviceIdentity
     private lateinit var signaling: Signaling
@@ -360,6 +367,7 @@ open class MainActivity : Activity() {
 
     private val longPressCheck = Runnable {
         val active = attempt ?: return@Runnable
+        if (!active.canInput()) return@Runnable
         val actions = touchEngine.onLongPress(SystemClock.uptimeMillis())
         dispatchPointerActions(active, actions)
     }
@@ -668,9 +676,13 @@ open class MainActivity : Activity() {
         serverSetupExpanded = !preferences.getBoolean("registered", false)
         syncServerSetupVisibility()
 
-        panel.addView(label("我的设备", 17f).apply {
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setPadding(dp(2), dp(2), 0, dp(8))
+        panel.addView(row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label("我的设备", 17f).apply {
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setPadding(dp(2), 0, 0, 0)
+            }, weighted())
+            addView(compactLightButton("检查更新", ::checkAppUpdate))
         })
         devices = column()
         panel.addView(devices)
@@ -2304,7 +2316,7 @@ open class MainActivity : Activity() {
         syncTouchModeUi()
         showBanner(
             when (touchEngine.mode) {
-                TouchMode.TOUCHPAD -> "鼠标指针：单指滑动移动鼠标，轻点左键，双指右键或滚动"
+                TouchMode.TOUCHPAD -> "单指滑动移动鼠标，按住约 300 毫秒后滑动拖拽，双指轻点右键"
                 TouchMode.DIRECT -> "屏幕触控：指哪点哪，长按右键，双指缩放"
                 TouchMode.NATIVE_TOUCH -> "Windows 原生多点触控：支持多指触控、双指缩放与滚动"
             }
@@ -2934,6 +2946,92 @@ open class MainActivity : Activity() {
         lastDevicesEvent = null
         signaling.connect(origin)
         showCachedDevices()
+    }
+
+    private fun checkAppUpdate() {
+        if (updateBusy) return
+        val current = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        updateBusy = true
+        val checking = AlertDialog.Builder(this).setTitle("检查更新")
+            .setMessage("正在检查 GitHub 发行版本…").setCancelable(false).show()
+        updateExecutor.execute {
+            val result = runCatching { appUpdate.check(current) }
+            main.post {
+                if (destroying || isFinishing) return@post
+                checking.dismiss()
+                updateBusy = false
+                val update = result.getOrNull()
+                val message = when {
+                    result.isFailure -> "无法检查更新，请确认可以访问 GitHub 后重试。"
+                    update == null -> "当前版本 $current 已是最新版本。"
+                    else -> "当前版本 $current，可更新到 ${update.version}。"
+                }
+                AlertDialog.Builder(this).setTitle("检查更新").setMessage(message)
+                    .setNegativeButton("关闭", null).apply {
+                        if (update != null) setPositiveButton("下载并更新") { _, _ -> downloadAppUpdate(update) }
+                    }.show()
+            }
+        }
+    }
+
+    private fun downloadAppUpdate(release: AndroidRelease) {
+        if (updateBusy) return
+        updateBusy = true
+        val progress = AlertDialog.Builder(this).setTitle("正在更新")
+            .setMessage("正在下载并校验 Android 安装包…").setCancelable(false).show()
+        updateExecutor.execute {
+            val directory = UpdateApkProvider.directory(this)
+            val apk = File(directory, randomId(16) + ".apk")
+            val result = runCatching {
+                check(directory.isDirectory || directory.mkdirs())
+                val now = System.currentTimeMillis()
+                directory.listFiles()?.filter { now - it.lastModified() > 24 * 60 * 60 * 1000L }
+                    ?.forEach { it.delete() }
+                appUpdate.download(release, apk)
+                val info = packageManager.getPackageArchiveInfo(apk.absolutePath, 0)
+                val installed = packageManager.getPackageInfo(packageName, 0)
+                check(info?.packageName == packageName && info.versionName == release.version &&
+                    packageVersionCode(info) > packageVersionCode(installed))
+            }
+            if (result.isFailure) apk.delete()
+            main.post {
+                if (destroying || isFinishing) return@post
+                progress.dismiss()
+                updateBusy = false
+                if (result.isFailure) {
+                    showNotice("更新包下载或校验失败，请重试")
+                    return@post
+                }
+                verifiedUpdate = apk
+                if (packageManager.canRequestPackageInstalls()) launchUpdateInstaller(apk)
+                else requestUpdateInstallPermission()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun packageVersionCode(info: android.content.pm.PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+
+    @Suppress("DEPRECATION")
+    private fun requestUpdateInstallPermission() {
+        AlertDialog.Builder(this).setTitle("允许安装更新")
+            .setMessage("在系统设置中允许 Own Remote 安装应用。返回后会打开系统安装器。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("打开设置") { _, _ ->
+                runCatching {
+                    startActivityForResult(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.fromParts("package", packageName, null)), grantUpdateInstall)
+                }.onFailure { showNotice("无法打开系统安装权限设置") }
+            }.show()
+    }
+
+    private fun launchUpdateInstaller(apk: File) {
+        val uri = UpdateApkProvider.uri(this, apk)
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, UpdateApkProvider.mimeType)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        }.onFailure { showNotice("无法打开 Android 系统安装器") }
     }
 
     private fun enrollmentDialog() {
@@ -6014,9 +6112,15 @@ open class MainActivity : Activity() {
         if (requestCode == screenShareAudioPermission) androidScreenShare?.onAudioPermissionResult()
     }
 
-    @Deprecated("Document picker callback")
+    @Deprecated("Activity result callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == grantUpdateInstall) {
+            val apk = verifiedUpdate
+            if (apk != null && packageManager.canRequestPackageInstalls()) launchUpdateInstaller(apk)
+            else showNotice("请允许此应用安装更新后重试")
+            return
+        }
         if (requestCode == screenSharePermission) {
             androidScreenShare?.onProjectionResult(resultCode, data)
             return
@@ -6588,6 +6692,8 @@ open class MainActivity : Activity() {
         attempt?.close()
         main.removeCallbacksAndMessages(null)
         enrollCall?.cancel()
+        if (updateBusy) appUpdate.cancel()
+        updateExecutor.shutdownNow()
         background.shutdownNow()
         if (::signaling.isInitialized) signaling.shutDown()
         if (::renderer.isInitialized) renderer.release()
@@ -6736,6 +6842,7 @@ open class MainActivity : Activity() {
         private const val pickDownload = 42
         private const val pickFolderUpload = 43
         private const val pickFolderDownload = 44
+        private const val grantUpdateInstall = 45
         private val screenBackground = Color.rgb(244, 246, 250)
         private val cardSurface = Color.WHITE
         private val cardBorder = Color.rgb(229, 234, 242)

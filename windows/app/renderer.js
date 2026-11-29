@@ -75,7 +75,7 @@ function refreshClientLockControls() {
   $('client-lock-now').hidden = $('client-lock-remove').hidden = !configured;
   $('client-lock-panel').hidden = !locked;
   for (const id of ['restore-host', 'minimize-tray', 'prevent-sleep', 'lock-on-disconnect', 'keep-session-on-lock', 'launch-login',
-    'manage-device-groups', 'local-shortcuts', 'session-shortcuts', 'session-key-map', 'network-proxy', 'relay-fallback']) {
+    'manage-device-groups', 'local-shortcuts', 'session-shortcuts', 'session-key-map', 'network-proxy', 'relay-fallback', 'check-update']) {
     if ($(id)) $(id).disabled = locked;
   }
 }
@@ -5110,6 +5110,38 @@ window.addEventListener('blur', releasePrimaryInput);
 $('device-group-filter').addEventListener('change', (event) => {
   groupFilter = event.currentTarget.value;
   renderDevices();
+});
+$('check-update').addEventListener('click', async () => {
+  const update = $('app-update-dialog');
+  const status = $('app-update-status');
+  const install = $('install-update');
+  install.hidden = true;
+  status.textContent = '正在检查 GitHub 发行版本…';
+  update.showModal();
+  try {
+    const { current, available, canInstall } = await api.checkUpdate();
+    status.textContent = available ? `当前版本 ${current}，可更新到 ${available}。` : `当前版本 ${current} 已是最新版本。`;
+    if (available && !canInstall) status.textContent += ' 运行便携版可直接安装更新。';
+    install.hidden = !available || !canInstall;
+  } catch (error) {
+    status.textContent = errorMessage(error);
+  }
+});
+$('install-update').addEventListener('click', async () => {
+  const status = $('app-update-status');
+  const install = $('install-update');
+  const close = $('close-update');
+  install.disabled = close.disabled = true;
+  status.textContent = '正在下载、校验并解压更新，完成后将重启。';
+  try {
+    await api.installUpdate();
+  } catch (error) {
+    status.textContent = errorMessage(error);
+    install.disabled = close.disabled = false;
+  }
+});
+$('app-update-dialog').addEventListener('cancel', (event) => {
+  if ($('close-update').disabled) event.preventDefault();
 });
 $('host-remote-apps').addEventListener('click', run(async () => {
   if (clientLocked() || current || remoteAppDialog) return;

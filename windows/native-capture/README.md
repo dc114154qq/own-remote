@@ -2,6 +2,8 @@
 
 此辅助进程用 Windows Graphics Capture 采集指定显示器，以 D3D11 共享纹理向父进程交付 BGRA8 画面。它关闭 WGC 的光标合成，另外发送光标位置和常见系统形状。辅助进程以内置管道收发消息，使用 Electron 主进程的既有会话授权和显示器选择。
 
+HDR 显示器使用 FP16 采集。转换在 GPU 中按该屏的 Windows SDR 白位归一化，然后将 SDR BGRA8 共享给 Electron。普通 SDR 显示器直接拷贝 BGRA8。更改屏幕的 HDR 模式或 SDR 内容亮度后，重新发起连接可刷新采集配置。
+
 ## 构建
 
 需要 CMake 3.20 或更新版本、Visual Studio 2022 的 MSVC x64 工具链，以及含 C++/WinRT 的 Windows SDK 10.0.26100.0。从项目根目录运行以下命令。
@@ -33,10 +35,10 @@ Electron 主进程通过 `spawn` 提供 `--parent <PID> --monitor-x <x> --monito
 
 父进程发送 `fps <1..144>\n` 可更新后续画面的拷贝频率。采集进程保留小数帧周期的累计进度。帧率变化或长间隔会重建时间基准，光标继续独立采样。
 
-帧率逻辑可以独立运行代码测试。
+可独立测试帧率逻辑和 HDR 画面转换。
 
 ```powershell
-cmake --build windows/build/native-capture --config Release --target capture-frame-pacer-test
+cmake --build windows/build/native-capture --config Release --target capture-frame-pacer-test capture-hdr-to-sdr-test
 ctest --test-dir windows/build/native-capture -C Release --output-on-failure
 ```
 

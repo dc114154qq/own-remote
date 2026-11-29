@@ -68,7 +68,6 @@ internal sealed class PointerAction {
 internal class TouchInputEngine(
     private val tapSlopPx: Float,
     private val edgeMarginPx: Float,
-    private val doubleTapWindowMs: Long = 280L,
     private val pointerTapSlopPx: Float = tapSlopPx,
     private val pointerPanMarginPx: Float = 8f,
 ) {
@@ -98,6 +97,9 @@ internal class TouchInputEngine(
     private var dragging = false
     private var rightHolding = false
     private var moved = false
+    // The hold detector cancels at half the click tolerance. Cursor motion has no such threshold.
+    private val pointerHoldSlopPx = (pointerTapSlopPx.toInt() / 2).toFloat()
+    private var pointerHoldCanceled = false
     private var twoFingerActive = false
     private var twoFingerMoved = false
     private var twoFingerTapStartedAt: Long? = null
@@ -110,7 +112,6 @@ internal class TouchInputEngine(
     private var remX = 0.0
     private var remY = 0.0
     private var downTime = 0L
-    private var lastTapTime: Long? = null
     private var downNormX = 0.5f
     private var downNormY = 0.5f
     private var lastTwoX1 = 0f
@@ -276,8 +277,6 @@ internal class TouchInputEngine(
     ): List<PointerAction> {
         val out = ArrayList<PointerAction>(2)
         if (activePointer || twoFingerActive) out.addAll(onCancel())
-        val dragArmed = lastTapTime?.let { nowMs - it in 0..doubleTapWindowMs } == true
-        lastTapTime = null
         longPressFired = false
         twoFingerActive = false
         twoFingerMoved = false
@@ -289,6 +288,7 @@ internal class TouchInputEngine(
         lastY = y
         downTime = nowMs
         moved = false
+        pointerHoldCanceled = false
         dragging = false
 
         if (mode == TouchMode.DIRECT) {
@@ -312,9 +312,6 @@ internal class TouchInputEngine(
             if (continuousRightClick) {
                 rightHolding = true
                 out.add(PointerAction.RelButton(2, true))
-            } else if (dragArmed) {
-                dragging = true
-                out.add(PointerAction.RelButton(0, true))
             }
         }
         return out
@@ -352,8 +349,9 @@ internal class TouchInputEngine(
             if (rawDx == 0f && rawDy == 0f) return emptyList()
             lastX = x
             lastY = y
-            // Tap recognition and pointer movement use independent thresholds.
-            moved = moved || max(abs(x - downX), abs(y - downY)) > pointerTapSlopPx
+            val displacement = max(abs(x - downX), abs(y - downY))
+            moved = moved || displacement > pointerTapSlopPx
+            pointerHoldCanceled = pointerHoldCanceled || displacement > pointerHoldSlopPx
             val viewport = localCursor?.let { computeViewport(viewWidth, viewHeight, frameWidth, frameHeight) }
             if (localCursor != null && viewport != null) {
                 remX = 0.0
@@ -386,6 +384,7 @@ internal class TouchInputEngine(
         if (!activePointer || moved || dragging || rightHolding || twoFingerActive || longPressFired) return emptyList()
         if (nowMs - downTime < longPressDelayMs) return emptyList()
         if (mode == TouchMode.TOUCHPAD) {
+            if (pointerHoldCanceled) return emptyList()
             dragging = true
             return listOf(PointerAction.RelButton(0, true))
         }
@@ -419,8 +418,7 @@ internal class TouchInputEngine(
         }
         if (!moved) {
             return if (mode == TouchMode.TOUCHPAD) {
-                if (nowMs - downTime !in 0L until 300L) return emptyList()
-                lastTapTime = nowMs
+                if (nowMs - downTime !in 0L until longPressDelayMs) return emptyList()
                 listOf(
                     PointerAction.RelButton(0, true),
                     PointerAction.RelButton(0, false),
@@ -532,19 +530,21 @@ internal class TouchInputEngine(
         dragging = false
         rightHolding = false
         moved = false
+        pointerHoldCanceled = false
         twoFingerActive = false
         twoFingerMoved = false
         twoFingerTapStartedAt = null
         twoFingerIntent = null
         longPressFired = false
-        lastTapTime = null
         remX = 0.0
         remY = 0.0
         return out
     }
 
     fun onSecondPointerDown(x1: Float, y1: Float, x2: Float, y2: Float, nowMs: Long): List<PointerAction> {
-        twoFingerTapStartedAt = nowMs.takeUnless { moved || dragging || rightHolding || longPressFired }
+        twoFingerTapStartedAt = nowMs.takeUnless {
+            moved || dragging || rightHolding || longPressFired || (mode == TouchMode.TOUCHPAD && pointerHoldCanceled)
+        }
         val out = ArrayList<PointerAction>(1)
         if (rightHolding) {
             rightHolding = false
@@ -564,7 +564,6 @@ internal class TouchInputEngine(
         twoFingerMoved = false
         twoFingerIntent = null
         longPressFired = false
-        lastTapTime = null
         lastTwoX1 = x1
         lastTwoY1 = y1
         lastTwoX2 = x2
@@ -595,7 +594,7 @@ internal class TouchInputEngine(
         val distDelta = abs(dist - lastTwoDist)
         val movement = hypot(dx.toDouble(), dy.toDouble())
 
-        val tapSlop = if (mode == TouchMode.TOUCHPAD) pointerTapSlopPx else tapSlopPx
+        val tapSlop = if (mode == TouchMode.TOUCHPAD) pointerHoldSlopPx else tapSlopPx
         if (maxOf(abs(dx1), abs(dy1), abs(dx2), abs(dy2)) > tapSlop) twoFingerTapStartedAt = null
         if (!twoFingerMoved && movement < tapSlopPx * 0.7f && distDelta < tapSlopPx * 0.8f) {
             return emptyList()

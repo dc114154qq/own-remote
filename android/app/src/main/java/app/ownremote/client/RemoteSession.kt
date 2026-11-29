@@ -2504,7 +2504,7 @@ internal class RemoteSession(
             ?: (video.members["framesPerSecond"] as? Number)?.toDouble()?.takeIf { it in 0.0..240.0 }?.roundToInt()
         onVideoDelivery(videoDeliverySummary(previous, timings))
         return listOfNotNull(
-            "${width}×${height}", fps?.let { "$it fps" },
+            "${width}×${height}", fps?.let { "解码 $it fps" },
             videoCodecName(codec?.members?.get("mimeType") as? String),
             video.seconds("jitter")?.let { "RTP 抖动 ${(it * 1000).roundToInt()} ms" },
             recentBufferMillis(previous, timings)?.let { "缓冲 ${it.roundToInt()} ms" },

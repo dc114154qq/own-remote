@@ -75,3 +75,33 @@ internal class DecodedFrameCadence {
         }
     }
 }
+
+/** Samples EGL swaps over one second independently of the RTP statistics polling interval. */
+internal class PresentedFrameRate {
+    private val timestamps = LongArray(256)
+    private var recordingSince: Long? = null
+    private var next = 0
+    private var count = 0
+
+    @Synchronized
+    fun onFrame(nowMs: Long) {
+        if (recordingSince == null) recordingSince = nowMs
+        timestamps[next] = nowMs
+        next = (next + 1) % timestamps.size
+        count = minOf(count + 1, timestamps.size)
+    }
+
+    @Synchronized
+    fun framesPerSecond(nowMs: Long): Int? {
+        val since = recordingSince ?: return null
+        if (nowMs - since < 1_000) return null
+        val start = nowMs - 1_000
+        var frames = 0
+        for (offset in 1..count) {
+            val at = timestamps[(next - offset + timestamps.size) % timestamps.size]
+            if (at <= start) break
+            if (at <= nowMs) frames++
+        }
+        return frames.takeIf { it <= 240 }
+    }
+}

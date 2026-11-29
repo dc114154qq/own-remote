@@ -4,10 +4,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
-const { autoQuality, defaultVideoFrameRate, maxCustomBitrateKbps, verifiedQuality, usesAutoQuality,
+const { autoQuality, defaultVideoFrameRate, maxCustomBitrateKbps, qualityResolutions, verifiedQuality, usesAutoQuality,
   startupVideoQuality, confirmedStartupQuality, videoQualityChoice, updateVideoQualityChoice, presetBitrateLimit,
   verifiedQualityPreference, controllerQualityForHost, customBitrateCapability, customBitrateProgress, customBitrateAt,
-  inspectColorNegotiation, formatColorFeedback, makeQualityRequests } = require('../app/video-quality');
+  inspectColorNegotiation, formatColorFeedback, makeQualityRequests, automaticResolutionAfterSlowFrames } = require('../app/video-quality');
 
 const standard = { width: 1280, height: 720, fps: 60, bitrateKbps: 4000 };
 const fine = { width: 1920, height: 1080, fps: 30, bitrateKbps: 8000 };
@@ -15,6 +15,20 @@ const primary = 'https://example.test';
 const secondary = 'https://other.test';
 const first = 'AAAAAAAAAAAAAAAAAAAAAA';
 const second = 'AAAAAAAAAAAAAAAAAAAAAQ';
+
+test('automatic resolution only falls after sustained encoding lag on an active source', () => {
+  const slow = { width: 1920, height: 1080, streamId: 'sender', captureFps: 60, encodeFps: 36 };
+  const firstSample = automaticResolutionAfterSlowFrames(null, slow, 1000);
+  assert.equal(automaticResolutionAfterSlowFrames(firstSample, slow, 1100), firstSample);
+  const secondSample = automaticResolutionAfterSlowFrames(firstSample, slow, 2400);
+  assert.equal(secondSample.ceiling, null);
+  assert.equal(automaticResolutionAfterSlowFrames(secondSample, slow, 3800).ceiling, 720);
+  assert.equal(automaticResolutionAfterSlowFrames(secondSample, slow, 6000).samples, 1);
+  assert.equal(automaticResolutionAfterSlowFrames(secondSample, { ...slow, streamId: 'replacement' }, 3800).samples, 1);
+  assert.equal(automaticResolutionAfterSlowFrames(secondSample, { ...slow, captureFps: 2, encodeFps: 1 }, 3800), null);
+  assert.equal(automaticResolutionAfterSlowFrames(secondSample, { ...slow, encodeFps: 55 }, 3800), null);
+  assert.equal(automaticResolutionAfterSlowFrames(secondSample, { ...slow, width: 1280, height: 720 }, 3800), null);
+});
 
 test('quality validation and automatic reset are scoped to the specified host and origin', () => {
   assert.equal(verifiedQuality({ ...standard, height: 1080 }), undefined);
@@ -153,7 +167,7 @@ test('remembered encoding limits apply before the signed answer and a refused pr
       tuneVideoSdp: (sdp) => sdp,
       sendHostDisplays() {},
       syncHostCursor() {},
-      autoQuality, defaultVideoFrameRate, usesAutoQuality, startupVideoQuality, presetBitrateLimit,
+      autoQuality, defaultVideoFrameRate, usesAutoQuality, startupVideoQuality, presetBitrateLimit, qualityResolutions,
       api: {
         close: () => assert.fail('The preset must not close the session'),
         async setNativeCaptureFrameRate({ id, token, fps }) { events.push(['capture-rate', id, token, fps]); return true; }
@@ -190,6 +204,14 @@ test('remembered encoding limits apply before the signed answer and a refused pr
     call.nativeCapture = { track, token: 'test-capture' };
     await setHostEncoding(call, { ...standard, fps: 120 });
     assert.deepEqual(events.slice(-2), [['configure', 4_000_000], ['capture-rate', call.id, 'test-capture', 120]]);
+    call.nativeCapture.size = { width: 1920, height: 1080 };
+    call.autoResolutionCeiling = 720;
+    await setHostEncoding(call, autoQuality);
+    assert.equal(params.encodings[0].scaleResolutionDownBy, 1.5);
+    assert.equal(params.encodings[0].maxFramerate, 60);
+    await setHostEncoding(call, fine);
+    assert.equal(params.encodings[0].scaleResolutionDownBy, 1);
+    assert.equal(params.encodings[0].maxFramerate, 30);
   }
 });
 

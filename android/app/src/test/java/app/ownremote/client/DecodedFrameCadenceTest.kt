@@ -6,6 +6,21 @@ import org.junit.Test
 
 class DecodedFrameCadenceTest {
     @Test
+    fun `presented fps counts actual swaps including idle and recovery`() {
+        val fps = PresentedFrameRate()
+        assertNull(fps.framesPerSecond(900))
+        for (frame in 0..60) fps.onFrame(frame * 1000L / 60)
+        assertNull(fps.framesPerSecond(999))
+        assertEquals(60, fps.framesPerSecond(1000))
+        fps.onFrame(1500)
+        fps.onFrame(2000)
+        assertEquals(2, fps.framesPerSecond(2000))
+        assertEquals(0, fps.framesPerSecond(3000))
+        for (frame in 1..144) fps.onFrame(3000 + frame * 1000L / 144)
+        assertEquals(144, fps.framesPerSecond(4000))
+    }
+
+    @Test
     fun `equal frame counts can have a different longest delivery gap`() {
         val cadence = DecodedFrameCadence()
         for (frame in 0..20) cadence.onFrame(frame * 16L, 1, 1920, 1080)

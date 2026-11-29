@@ -124,6 +124,19 @@ function usesAutoQuality(quality) {
     !quality.chroma444 && !quality.hdr && !quality.preset);
 }
 
+function automaticResolutionAfterSlowFrames(previous, sample, now) {
+  const { captureFps, encodeFps, width, height, streamId } = sample;
+  const shortSide = Math.min(width, height);
+  if (shortSide < 1080 || !Number.isFinite(shortSide) || !streamId ||
+      !Number.isFinite(captureFps) || captureFps < 48 ||
+      !Number.isFinite(encodeFps) || encodeFps >= captureFps * 0.8) return null;
+  const keep = previous?.streamId === streamId && previous?.shortSide === shortSide;
+  if (keep && now - previous.at < 900) return previous;
+  const samples = keep && now - previous.at <= 2600 ? previous.samples + 1 : 1;
+  const ceiling = samples >= 3 ? (shortSide >= 1440 ? 1080 : 720) : null;
+  return { streamId, shortSide, samples, at: now, ceiling };
+}
+
 function startupVideoQuality(value) {
   const quality = verifiedQuality(value);
   if (!quality) return undefined;
@@ -251,7 +264,7 @@ function makeQualityRequests() {
 
 if (typeof module !== 'undefined') module.exports = {
   qualityResolutions, qualityFrameRates, defaultVideoFrameRate, maxCustomBitrateKbps, autoQuality, qualityId,
-  verifiedQuality, usesAutoQuality, presetBitrateLimit,
+  verifiedQuality, usesAutoQuality, presetBitrateLimit, automaticResolutionAfterSlowFrames,
   initialCustomBitrateKbps, customBitrateCapability, customBitrateProgress, customBitrateAt,
   verifiedQualityPreference, controllerQualityForHost,
   startupVideoQuality, confirmedStartupQuality,

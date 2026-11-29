@@ -288,6 +288,15 @@ open class MainActivity : Activity() {
     private var separateAudioEnabled: Boolean? = null
     private var directFailureReport: String? = null
     private var diagnosticsDialog: AlertDialog? = null
+    private var displayedDiagnostics: String? = null
+    private val diagnosticsUpdate = Runnable {
+        val dialog = diagnosticsDialog ?: return@Runnable
+        val text = diagnosticsText()
+        if (text != displayedDiagnostics) {
+            displayedDiagnostics = text
+            dialog.setMessage(text)
+        }
+    }
     private var sessionAudioDialog: AlertDialog? = null
     private var remoteDisplays: List<RemoteDisplay> = emptyList()
     private var currentDisplayId: String = ""
@@ -369,6 +378,7 @@ open class MainActivity : Activity() {
         }
     }
     private var decodedFrameCadence: DecodedFrameCadence? = null
+    @Volatile private var presentedFrameRate: PresentedFrameRate? = null
 
     private val longPressCheck = Runnable {
         val active = attempt ?: return@Runnable
@@ -4017,6 +4027,7 @@ open class MainActivity : Activity() {
                 showDesktopSession(peer, permissions == SessionPermissions.viewOnly || recovery?.viewOnly == true, lowLatency)
                 val cadence = DecodedFrameCadence()
                 decodedFrameCadence = cadence
+                presentedFrameRate = if (observesFirstSwap) PresentedFrameRate() else null
                 sessionVideoSink(++viewerGeneration, cadence)
             }
         }
@@ -4209,7 +4220,9 @@ open class MainActivity : Activity() {
         // The bundled SurfaceViewRenderer does not expose EglRenderer's post-swap listener.
         val field = SurfaceViewRenderer::class.java.getDeclaredField("eglRenderer").apply { isAccessible = true }
         val eglRenderer = field.get(renderer) as org.webrtc.EglRenderer
+        // The listener runs after swapBuffers, on the EGL render thread.
         eglRenderer.addRenderListener {
+            presentedFrameRate?.onFrame(SystemClock.elapsedRealtime())
             val generation = awaitingFirstSwap.getAndSet(-1)
             if (generation >= 0) main.post {
                 if (generation == viewerGeneration && inSession) connectingOverlay.visibility = View.GONE
@@ -4503,8 +4516,9 @@ open class MainActivity : Activity() {
             if (Build.VERSION.SDK_INT >= 30) floatingBall.stateDescription = if (text.endsWith("ms")) "链路往返 $text" else null
         }
         if (::miniHud.isInitialized && miniHudVisible) {
-            val fpsPart = decodedVideo?.substringBefore(" · RTP")?.let { " · $it" } ?: ""
-            miniHud.text = if (text.endsWith("ms")) "链路 RTT $text$fpsPart" else "$text$fpsPart"
+            val latency = if (text.endsWith("ms")) "链路 RTT $text" else text
+            val report = listOfNotNull(latency, decodedVideo?.substringBefore(" · "), renderFpsLabel()).joinToString(" · ")
+            if (miniHud.text.toString() != report) miniHud.text = report
         }
     }
 
@@ -4569,6 +4583,7 @@ open class MainActivity : Activity() {
             viewerGeneration++
             awaitingFirstSwap.set(-1)
             decodedFrameCadence = null
+            presentedFrameRate = null
             main.removeCallbacks(longPressCheck)
             displaySwitchCover.visibility = View.GONE
             connectingOverlay.visibility = View.GONE
@@ -4838,16 +4853,23 @@ open class MainActivity : Activity() {
     }
 
     private fun decodedQuality(value: String?) {
-        if (decodedVideo == value) return
         decodedVideo = value
-        showQuality()
+        refreshQualityText()
     }
 
     private fun showQuality() {
-        val request = "请求 ${requestedQuality.summary()}"
-        val current = decodedVideo?.let { "实际 $it" }
-        qualityView.text = listOfNotNull(request, current, qualityFeedback).joinToString(" ｜ ")
+        refreshQualityText()
         refreshDrawerDisplayPage()
+    }
+
+    private fun renderFpsLabel(): String? =
+        presentedFrameRate?.framesPerSecond(SystemClock.elapsedRealtime())?.let { "画面 $it fps" }
+
+    private fun refreshQualityText() {
+        val request = "请求 ${requestedQuality.summary()}"
+        val current = decodedVideo?.substringBefore(" · ")?.let { "实际 $it" }
+        val text = listOfNotNull(request, current, renderFpsLabel(), qualityFeedback).joinToString(" ｜ ")
+        if (qualityView.text.toString() != text) qualityView.text = text
         refreshDiagnostics()
     }
 
@@ -4929,6 +4951,7 @@ open class MainActivity : Activity() {
         attempt?.let { "连接模式 · 仅 P2P 直连" },
         attempt?.let { "声音模式 · ${currentAudioModeLabel(it)}" },
         qualityView.text.toString(),
+        decodedVideo?.let { "解码 · $it" },
         "被控端 · ${hostVideo ?: "等待被控端采样"}",
         videoDelivery?.let { "手机端 · $it" },
         decodedFrameCadence?.summary(SystemClock.elapsedRealtime(), displayFrameRevision),
@@ -4937,18 +4960,28 @@ open class MainActivity : Activity() {
     ).joinToString("\n\n")
 
     private fun refreshDiagnostics() {
-        diagnosticsDialog?.setMessage(diagnosticsText())
+        if (diagnosticsDialog == null) return
+        main.removeCallbacks(diagnosticsUpdate)
+        main.post(diagnosticsUpdate)
     }
 
     private fun showDiagnostics() {
+        val text = diagnosticsText()
         val builder = AlertDialog.Builder(this).setTitle("连接诊断")
-            .setMessage(diagnosticsText()).setPositiveButton("关闭", null)
+            .setMessage(text).setPositiveButton("关闭", null)
         val session = attempt
         if (session != null && sessionAudioPeer(session) != null) {
             builder.setNeutralButton("声音模式") { _, _ -> showSessionAudioMode(session) }
         }
         diagnosticsDialog = builder.show().also { dialog ->
-            dialog.setOnDismissListener { if (diagnosticsDialog === dialog) diagnosticsDialog = null }
+            displayedDiagnostics = text
+            dialog.setOnDismissListener {
+                if (diagnosticsDialog === dialog) {
+                    diagnosticsDialog = null
+                    displayedDiagnostics = null
+                    main.removeCallbacks(diagnosticsUpdate)
+                }
+            }
         }
     }
 

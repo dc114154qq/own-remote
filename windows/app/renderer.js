@@ -2267,8 +2267,15 @@ async function setHostEncoding(call, quality) {
   const parameters = sender?.getParameters();
   const encoding = parameters?.encodings?.[0];
   if (!encoding || ((quality.width || quality.preset) && (!settings?.width || !settings?.height))) return false;
-  const scaleResolutionDownBy = quality.width
-    ? Math.max(1, settings.width / quality.width, settings.height / quality.height) : 1;
+  let scaleResolutionDownBy = 1;
+  if (quality.width) {
+    scaleResolutionDownBy = Math.max(1, settings.width / quality.width, settings.height / quality.height);
+  } else if (automatic && call.autoResolutionCeiling && settings?.width > 0 && settings?.height > 0) {
+    const shortSide = Math.min(settings.width, settings.height);
+    const longSide = Math.max(settings.width, settings.height);
+    scaleResolutionDownBy = Math.max(1, shortSide / call.autoResolutionCeiling, longSide /
+      qualityResolutions.get(call.autoResolutionCeiling));
+  }
   const maxFramerate = quality.fps || defaultVideoFrameRate;
   const maxBitrate = quality.preset
     ? presetBitrateLimit(quality.preset, Math.round(settings.width / scaleResolutionDownBy),
@@ -2301,6 +2308,32 @@ async function setHostEncoding(call, quality) {
     await api.setNativeCaptureFrameRate({ id: call.id, token: capture.token, fps: limits.maxFramerate }).catch(() => false);
   }
   return true;
+}
+
+async function applyAutomaticFrameBudget(call, track, outbound, packet, now) {
+  if (!usesAutoQuality(call.lastQuality) || call.qualityApplying || call.promotingNativeCapture ||
+      call.restartInProgress || call.inputRestartPending || call.privacyChanging ||
+      !routeAllowed(call) || !outbound || !packet) {
+    call.automaticSlowFrames = undefined;
+    return;
+  }
+  const sample = automaticResolutionAfterSlowFrames(call.automaticSlowFrames, {
+    captureFps: packet.captureFps, encodeFps: packet.encodeFps,
+    width: outbound.frameWidth, height: outbound.frameHeight, streamId: track.id + ':' + outbound.id
+  }, now);
+  call.automaticSlowFrames = sample;
+  if (!sample?.ceiling || (call.autoResolutionCeiling && call.autoResolutionCeiling <= sample.ceiling)) return;
+  const previous = call.autoResolutionCeiling;
+  call.autoResolutionCeiling = sample.ceiling;
+  call.automaticSlowFrames = undefined;
+  call.qualityApplying = true;
+  try {
+    if (!await setHostEncoding(call, autoQuality)) call.autoResolutionCeiling = previous;
+  } catch {
+    call.autoResolutionCeiling = previous;
+  } finally {
+    call.qualityApplying = false;
+  }
 }
 
 async function configureStartupQuality(call, quality) {
@@ -3738,6 +3771,7 @@ async function showPath(call) {
       call.hostVideoSnapshot = snapshot;
       showHostVideo(describeHostVideo(packet));
       const now = performance.now();
+      void applyAutomaticFrameBudget(call, track, snapshot.outbound, packet, now);
       if (packet && call.channel.bufferedAmount === 0 && now - (call.lastHostVideoStatsAt ?? -Infinity) >= 1000 &&
           sendData(call, packet)) {
         call.lastHostVideoStatsAt = now;

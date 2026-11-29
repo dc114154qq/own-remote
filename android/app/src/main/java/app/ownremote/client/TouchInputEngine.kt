@@ -11,10 +11,8 @@ internal fun pointerMoveInterval(refreshHz: Float): Long =
     refreshHz.takeIf { it.isFinite() && it >= 60f }
         ?.let { (1_000f / it.coerceAtMost(120f)).toLong() } ?: 16L
 
-// Exact UU Remote 4.49.0 ScreenKeyboardFragment.A(F) auto-pan formula:
-// Shifts the remote desktop upward when the active typing anchor is covered by the keyboard,
-// centering the anchor in the remaining visible upper band without pulling the desktop bottom
-// above the top edge of the keyboard.
+// Move a covered typing anchor into the visible area while keeping the frame bottom
+// at or below the keyboard's top edge.
 internal fun computeKeyboardShiftY(
     viewerHeight: Int,
     keyboardHeightPx: Float,
@@ -105,6 +103,7 @@ internal class TouchInputEngine(
     private var twoFingerTapStartedAt: Long? = null
     private var twoFingerMoveStartedAt: Long? = null
     private var twoFingerScreenEdgePx = 0
+    private var requestedPinchZoom = 1f
     private enum class TwoFingerIntent { PINCH, PAN, WHEEL }
     private var twoFingerIntent: TwoFingerIntent? = null
     private var downX = 0f
@@ -157,6 +156,13 @@ internal class TouchInputEngine(
         zoom = 1f
         panX = 0f
         panY = 0f
+    }
+
+    fun applyZoomReset(startZoom: Float, startPanX: Float, startPanY: Float, fraction: Float) {
+        val remaining = 1f - fraction
+        zoom = 1f + (startZoom - 1f) * remaining
+        panX = startPanX * remaining
+        panY = startPanY * remaining
     }
 
     fun computeFittedSize(viewWidth: Int, viewHeight: Int, frameWidth: Int, frameHeight: Int, fit: DisplayFitMode = fitMode): Pair<Int, Int>? {
@@ -359,7 +365,9 @@ internal class TouchInputEngine(
                 remY = 0.0
                 val move = moveLocalPointer(localCursor.first, localCursor.second,
                     rawDx * touchpadSensitivity, rawDy * touchpadSensitivity, viewport,
-                    viewWidth, viewHeight, carryCursorWithFrame = true, insets = insets)
+                    // While a button is held, keep the cursor at the visible edge and
+                    // send its position in the newly panned frame on the same sample.
+                    viewWidth, viewHeight, carryCursorWithFrame = !dragging && !rightHolding, insets = insets)
                 if (move.x != localCursor.first || move.y != localCursor.second ||
                     move.localX != localCursor.first || move.localY != localCursor.second) {
                     out.add(move)
@@ -563,6 +571,7 @@ internal class TouchInputEngine(
         twoFingerActive = true
         twoFingerMoveStartedAt = null
         twoFingerScreenEdgePx = screenEdgePx
+        requestedPinchZoom = zoom
         twoFingerIntent = null
         longPressFired = false
         lastTwoX1 = x1
@@ -613,8 +622,7 @@ internal class TouchInputEngine(
             val parallel = (dx1 * dx2 + dy1 * dy2) >= first * second * 0.5
             when {
                 shorterMove >= smallMovePx && parallel ->
-                    if (!allowRemoteScroll || zoom != 1f || fitMode == DisplayFitMode.FILL) TwoFingerIntent.PAN
-                    else TwoFingerIntent.WHEEL
+                    if (allowRemoteScroll) TwoFingerIntent.WHEEL else TwoFingerIntent.PAN
                 shorterMove >= smallMovePx || longerMove >= singleFingerMovePx -> TwoFingerIntent.PINCH
                 else -> return emptyList()
             }
@@ -630,12 +638,14 @@ internal class TouchInputEngine(
         when (intent) {
             TwoFingerIntent.PINCH -> {
                 // Keep the content beneath the pinch focus at the same screen position.
-                val nextZoom = zoom * scaleRatio
-                if (nextZoom !in 0.8f..6f || nextZoom == zoom) return emptyList()
+                requestedPinchZoom *= scaleRatio
+                val nextZoom = requestedPinchZoom.coerceIn(pinchZoomLimits)
+                if (nextZoom == zoom) return emptyList()
+                val appliedScale = nextZoom / zoom
                 val focusX = (x1 + x2) / 2f - viewWidth / 2f
                 val focusY = (y1 + y2) / 2f - viewHeight / 2f - keyboardShiftY
-                panX = (panX - focusX) * scaleRatio + focusX
-                panY = (panY - focusY) * scaleRatio + focusY
+                panX = (panX - focusX) * appliedScale + focusX
+                panY = (panY - focusY) * appliedScale + focusY
                 zoom = nextZoom
             }
             TwoFingerIntent.PAN -> {
@@ -673,6 +683,7 @@ internal class TouchInputEngine(
     fun onTwoFingerUp(nowMs: Long): List<PointerAction> {
         if (!twoFingerActive) return emptyList()
         val wasTap = twoFingerTapStartedAt?.let { nowMs - it in 0L until 300L } == true
+        if (twoFingerIntent == TwoFingerIntent.PINCH && requestedPinchZoom !in pinchZoomLimits) resetZoom()
         twoFingerActive = false
         twoFingerTapStartedAt = null
         twoFingerIntent = null
@@ -689,5 +700,9 @@ internal class TouchInputEngine(
             PointerAction.Button(2, true, lastDirectX, lastDirectY),
             PointerAction.Button(2, false, lastDirectX, lastDirectY),
         )
+    }
+
+    private companion object {
+        val pinchZoomLimits = 0.8f..6f
     }
 }

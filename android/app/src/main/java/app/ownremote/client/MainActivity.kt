@@ -1,5 +1,6 @@
 package app.ownremote.client
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -56,6 +57,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
@@ -348,6 +350,7 @@ open class MainActivity : Activity() {
     private val pcModifiers = listOf("Ctrl" to "ControlLeft", "Alt" to "AltLeft", "Shift" to "ShiftLeft", "Win" to "MetaLeft")
     private var frameSize = 0 to 0
     private val stableVideoViewport = StableVideoViewport()
+    private var zoomResetAnimator: ValueAnimator? = null
     @Volatile private var viewerGeneration = 0
     private val awaitingFirstSwap = java.util.concurrent.atomic.AtomicInteger(-1)
     private var observesFirstSwap = false
@@ -1091,7 +1094,7 @@ open class MainActivity : Activity() {
         quickTypeBar.visibility = View.VISIBLE
         updateFloatingMouseBarVisibility()
         switchKeyboardTab(tab, forceShowIme = tab == KeyboardTab.IME)
-        quickTypeBar.requestApplyInsets()
+        rootContainer.requestApplyInsets()
         registerGameBack()
     }
 
@@ -1210,6 +1213,31 @@ open class MainActivity : Activity() {
         }
         quickTypeBar.translationY = -bottom.toFloat()
         updateKeyboardScreenShift()
+    }
+
+    private fun updateKeyboardInsets(insets: WindowInsets? = rootContainer.rootWindowInsets) {
+        if (!keyboardPanelVisible() || viewer.height <= 0) return
+        val visible = Rect()
+        viewer.getWindowVisibleDisplayFrame(visible)
+        val location = IntArray(2)
+        viewer.getLocationOnScreen(location)
+        val viewerBottom = location[1] + viewer.height
+        val coveredBottom = if (visible.height() > 0) (viewerBottom - visible.bottom).coerceAtLeast(0) else 0
+        val imeBottom: Int
+        val systemBottom: Int
+        if (Build.VERSION.SDK_INT >= 30 && insets != null) {
+            val windowBottom = windowManager.currentWindowMetrics.bounds.bottom
+            val belowViewer = (windowBottom - viewerBottom).coerceAtLeast(0)
+            imeBottom = maxOf(coveredBottom, insets.getInsets(WindowInsets.Type.ime()).bottom - belowViewer)
+            systemBottom = (insets.getInsets(WindowInsets.Type.systemBars()).bottom - belowViewer).coerceAtLeast(0)
+        } else {
+            imeBottom = coveredBottom
+            systemBottom = 0
+        }
+        if (imeBottom == imeBottomInsetPx && systemBottom == systemBottomInsetPx) return
+        imeBottomInsetPx = imeBottom
+        systemBottomInsetPx = systemBottom
+        applyKeyboardInsetOffset()
     }
 
     private fun updateKeyboardScreenShift() {
@@ -2318,8 +2346,8 @@ open class MainActivity : Activity() {
         syncTouchModeUi()
         showBanner(
             when (touchEngine.mode) {
-                TouchMode.TOUCHPAD -> "单指移动鼠标，长按后拖拽。双指轻点右键，捏合缩放，放大后双指同向移动画面"
-                TouchMode.DIRECT -> "屏幕触控：指哪点哪，长按右键。双指捏合缩放，放大后双指同向移动画面"
+                TouchMode.TOUCHPAD -> "单指移动鼠标，长按后拖拽。双指轻点右键，捏合缩放，同向滑动滚动远端页面"
+                TouchMode.DIRECT -> "屏幕触控：指哪点哪，长按右键。双指捏合缩放，同向滑动滚动远端页面"
                 TouchMode.NATIVE_TOUCH -> "Windows 原生多点触控：支持多指触控、双指缩放与滚动"
             }
         )
@@ -2398,7 +2426,7 @@ open class MainActivity : Activity() {
         fitButton.text = if (touchEngine.fitMode == DisplayFitMode.FIT) "适应" else "铺满"
         syncDrawerTileStyles()
         updateRendererLayout()
-        showBanner(if (touchEngine.fitMode == DisplayFitMode.FIT) "自适应全屏（完整显示全部桌面区域）" else "铺满屏幕（双指拖动可平移视野）")
+        showBanner(if (touchEngine.fitMode == DisplayFitMode.FIT) "自适应全屏（完整显示全部桌面区域）" else "铺满屏幕")
     }
 
     private fun toggleAudioMute() {
@@ -4887,7 +4915,7 @@ open class MainActivity : Activity() {
             isCursorVisible = false
             setTextColor(Color.TRANSPARENT)
             filters = arrayOf(InputFilter.LengthFilter(8192))
-            imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or
                 EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             setOnEditorActionListener { _, actionId, event ->
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
@@ -5080,25 +5108,19 @@ open class MainActivity : Activity() {
             }
         }
         if (Build.VERSION.SDK_INT >= 30) {
-            quickTypeBar.setOnApplyWindowInsetsListener { _, insets ->
-                imeBottomInsetPx = insets.getInsets(WindowInsets.Type.ime()).bottom
-                systemBottomInsetPx = insets.getInsets(WindowInsets.Type.systemBars()).bottom
-                applyKeyboardInsetOffset()
+            rootContainer.setOnApplyWindowInsetsListener { _, insets ->
+                updateKeyboardInsets(insets)
                 insets
             }
-        } else {
-            val bounds = Rect()
-            viewer.viewTreeObserver.addOnGlobalLayoutListener {
-                if (keyboardPanelVisible()) {
-                    viewer.getWindowVisibleDisplayFrame(bounds)
-                    val location = IntArray(2)
-                    viewer.getLocationOnScreen(location)
-                    imeBottomInsetPx = (location[1] + viewer.height - bounds.bottom).coerceAtLeast(0)
-                    systemBottomInsetPx = 0
-                    applyKeyboardInsetOffset()
+            rootContainer.setWindowInsetsAnimationCallback(object :
+                WindowInsetsAnimation.Callback(WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                override fun onProgress(insets: WindowInsets, runningAnimations: MutableList<WindowInsetsAnimation>): WindowInsets {
+                    updateKeyboardInsets(insets)
+                    return insets
                 }
-            }
+            })
         }
+        viewer.viewTreeObserver.addOnGlobalLayoutListener { updateKeyboardInsets() }
     }
 
     private fun refreshModifiers() {
@@ -6408,6 +6430,7 @@ open class MainActivity : Activity() {
         val now = action.eventTime
         when (action.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                finishZoomReset()
                 if (toolbarExpanded) toggleToolbar()
                 touchEngine.screenToNormalized(x, y, viewer.width, viewer.height, fw, fh, clampAlways = true)
                     ?.let { lastViewerAnchorNormY = it.second }
@@ -6439,7 +6462,7 @@ open class MainActivity : Activity() {
             MotionEvent.ACTION_POINTER_UP -> {
                 main.removeCallbacks(longPressCheck)
                 if (action.pointerCount == 2) {
-                    dispatchPointerActions(active, touchEngine.onTwoFingerUp(now))
+                    dispatchPointerActions(active, finishTwoFingerGesture(now))
                 }
             }
             MotionEvent.ACTION_UP -> {
@@ -6475,11 +6498,41 @@ open class MainActivity : Activity() {
             event.eventTime, minOf(realSize.x, realSize.y))
     }
 
+    private fun finishTwoFingerGesture(now: Long): List<PointerAction> {
+        val startZoom = touchEngine.zoom
+        val startPanX = touchEngine.panX
+        val startPanY = touchEngine.panY
+        val actions = touchEngine.onTwoFingerUp(now)
+        if (startZoom != touchEngine.zoom || startPanX != touchEngine.panX || startPanY != touchEngine.panY) {
+            val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 180
+                addUpdateListener {
+                    val fraction = it.animatedValue as Float
+                    touchEngine.applyZoomReset(startZoom, startPanX, startPanY, fraction)
+                    applyViewportTransform()
+                    if (fraction >= 1f) zoomResetAnimator = null
+                }
+            }
+            zoomResetAnimator = animator
+            animator.start()
+        }
+        return actions
+    }
+
+    private fun finishZoomReset() {
+        val animator = zoomResetAnimator ?: return
+        zoomResetAnimator = null
+        animator.cancel()
+        touchEngine.resetZoom()
+        applyViewportTransform()
+    }
+
     private fun viewingTouch(event: MotionEvent): Boolean {
         val (fw, fh) = viewportFrameSize()
         if (fw <= 0 || fh <= 0 || viewer.width <= 0 || viewer.height <= 0) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                finishZoomReset()
                 if (toolbarExpanded) toggleToolbar()
                 if (annotating) viewerAnnotation.start(event.x, event.y)
             }
@@ -6494,7 +6547,7 @@ open class MainActivity : Activity() {
             } else {
                 viewerAnnotation.append(event.x, event.y)
             }
-            MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount == 2) touchEngine.onTwoFingerUp(event.eventTime)
+            MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount == 2) finishTwoFingerGesture(event.eventTime)
             MotionEvent.ACTION_UP -> {
                 viewerAnnotation.append(event.x, event.y, final = true)
                 viewerAnnotation.finish()
@@ -6571,6 +6624,7 @@ open class MainActivity : Activity() {
     }
 
     private fun clearPointerState() {
+        finishZoomReset()
         clearMouseLock()
         if (virtualTouchpadVisible()) virtualTouchpad.reset()
         if (::remoteCursor.isInitialized) endCursorPrediction()

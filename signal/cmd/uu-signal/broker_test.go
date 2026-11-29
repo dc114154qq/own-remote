@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha1"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -82,6 +84,69 @@ func signEnvelope(from testDevice, to, kind, session, body string) envelope {
 	return envelope{Kind: kind, Session: session, Body: enc, Signature: encoding.EncodeToString(ed25519.Sign(from.key, []byte(message)))}
 }
 
+func TestLegacyStoreMigrationKeepsIdentityAndEnrollment(t *testing.T) {
+	ctx := context.Background()
+	file := filepath.Join(t.TempDir(), "legacy.sqlite")
+	legacy, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	_, err = legacy.Exec(`
+CREATE TABLE devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, revoked INTEGER);
+CREATE TABLE invitations(digest BLOB PRIMARY KEY, expires INTEGER NOT NULL);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing, next := identity(t), identity(t)
+	now := time.Now()
+	if _, err := legacy.Exec(`INSERT INTO devices(id,name,created) VALUES(?,'old device name',?)`, existing.id, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	token, err := randomToken(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte(token))
+	if _, err := legacy.Exec(`INSERT INTO invitations(digest,expires) VALUES(?,?)`, digest[:], now.Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openStore(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var hasName bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('devices') WHERE name='name')`).Scan(&hasName); err != nil || hasName {
+		t.Fatalf("legacy device names remain: %v, %v", hasName, err)
+	}
+	if err := enroll(ctx, db, next.id, token); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []testDevice{existing, next} {
+		if owner, err := registeredOwner(ctx, db, d.id); err != nil || owner != "default" {
+			t.Fatalf("migration lost default enrollment: %q, %v", owner, err)
+		}
+	}
+	if err := assignOwner(db, "first", []string{existing.id, identity(t).id}); err == nil {
+		t.Fatal("assignment accepted an unregistered identity")
+	}
+	if owner, err := registeredOwner(ctx, db, existing.id); err != nil || owner != "default" {
+		t.Fatalf("partial owner change: %q, %v", owner, err)
+	}
+	if err := assignOwner(db, "first", []string{existing.id, next.id}); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []testDevice{existing, next} {
+		if owner, err := registeredOwner(ctx, db, d.id); err != nil || owner != "first" {
+			t.Fatalf("assignment lost the registered identity: %q, %v", owner, err)
+		}
+	}
+}
+
 func TestPersonalDevicesAndSecureSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -97,7 +162,7 @@ func TestPersonalDevicesAndSecureSession(t *testing.T) {
 	go b.maintain()
 	controller, host := identity(t), identity(t)
 	for _, d := range []testDevice{controller, host} {
-		token, err := createInvite(db, time.Minute)
+		token, err := createInvite(db, time.Minute, "alice")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,7 +173,7 @@ func TestPersonalDevicesAndSecureSession(t *testing.T) {
 			t.Fatalf("used token: %d", got)
 		}
 	}
-	oldToken, err := createInvite(db, -time.Minute)
+	oldToken, err := createInvite(db, -time.Minute, "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +191,15 @@ func TestPersonalDevicesAndSecureSession(t *testing.T) {
 	}
 	remote, authProof := authenticate(controller)
 	desktop, _ := authenticate(host)
+	stranger := identity(t)
+	otherToken, err := createInvite(db, time.Minute, "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := postEnrollment(t, server.URL, stranger, otherToken); got != http.StatusOK {
+		t.Fatalf("second owner's enrollment: %d", got)
+	}
+	other, _ := authenticate(stranger)
 	replay := dial(t, ctx, server.URL)
 	expect(t, ctx, replay, "challenge")
 	send(t, ctx, replay, authProof)
@@ -133,8 +207,20 @@ func TestPersonalDevicesAndSecureSession(t *testing.T) {
 		t.Fatalf("authentication replay: %v", err)
 	}
 	send(t, ctx, remote, map[string]string{"type": "list"})
-	if got := expect(t, ctx, remote, "devices")["devices"].([]any); len(got) != 2 {
-		t.Fatalf("devices: %v", got)
+	if got := expect(t, ctx, remote, "devices")["devices"].([]any); len(got) != 0 {
+		t.Fatalf("empty presence request exposed devices: %v", got)
+	}
+	send(t, ctx, remote, request{Type: "list", Peers: []string{host.id, stranger.id, host.id}})
+	got := expect(t, ctx, remote, "devices")["devices"].([]any)
+	if len(got) != 1 {
+		t.Fatalf("device presence: %v", got)
+	}
+	if item := got[0].(map[string]any); len(item) != 2 || item["id"] != host.id || item["online"] != true {
+		t.Fatalf("presence exposed other fields or the wrong device: %v", item)
+	}
+	send(t, ctx, other, request{Type: "list", Peers: []string{host.id, controller.id}})
+	if got := expect(t, ctx, other, "devices")["devices"].([]any); len(got) != 0 {
+		t.Fatalf("other owner's device presence leaked: %v", got)
 	}
 	session, err := randomToken(16)
 	if err != nil {
@@ -149,6 +235,16 @@ func TestPersonalDevicesAndSecureSession(t *testing.T) {
 		return fmt.Sprintf(`{"sdp":{"sdp":"a=fingerprint:sha-256 %s"},"issuedAt":%d,"directOnly":true,"relayFallback":true}`, fingerprint, at.UnixMilli())
 	}
 	now := time.Now()
+	crossOffer := signEnvelope(stranger, host.id, "offer", session, offerBody("AA", now))
+	send(t, ctx, other, request{Type: "send", To: host.id, Message: &crossOffer})
+	if got := expect(t, ctx, other, "error")["code"]; got != "offline" {
+		t.Fatalf("cross-owner offer was not rejected: %v", got)
+	}
+	wake := signEnvelope(stranger, host.id, "wol", session, fmt.Sprintf(`{"issuedAt":%d}`, now.UnixMilli()))
+	send(t, ctx, other, request{Type: "send", To: host.id, Message: &wake})
+	if got := expect(t, ctx, other, "error")["code"]; got != "offline" {
+		t.Fatalf("cross-owner wake was not rejected: %v", got)
+	}
 	offer := signEnvelope(controller, host.id, "offer", session, offerBody("AA", now))
 	tampered := offer
 	tampered.Body = encoding.EncodeToString([]byte(offerBody("FF", now)))
@@ -173,6 +269,10 @@ func TestPersonalDevicesAndSecureSession(t *testing.T) {
 	answer := signEnvelope(host, controller.id, "answer", session, relayAnswer)
 	send(t, ctx, desktop, request{Type: "send", To: controller.id, Message: &answer})
 	expect(t, ctx, remote, "message")
+	send(t, ctx, other, turn)
+	if got := expect(t, ctx, other, "error")["code"]; got != "unknown-session" {
+		t.Fatalf("cross-owner TURN credentials leaked: %v", got)
+	}
 	send(t, ctx, remote, turn)
 	servers := expect(t, ctx, remote, "ice")["iceServers"].([]any)
 	credentials := servers[1].(map[string]any)
@@ -230,8 +330,8 @@ func TestPersonalDevicesAndSecureSession(t *testing.T) {
 	if got := expect(t, ctx, desktop, "session-ended"); got["session"] != session || got["reason"] != "device-revoked" {
 		t.Fatalf("revocation did not notify the host with the final reason: %v", got)
 	}
-	send(t, ctx, desktop, map[string]string{"type": "list"})
-	if got := expect(t, ctx, desktop, "devices")["devices"].([]any); len(got) != 1 || got[0].(map[string]any)["id"] != host.id {
+	send(t, ctx, desktop, request{Type: "list", Peers: []string{controller.id}})
+	if got := expect(t, ctx, desktop, "devices")["devices"].([]any); len(got) != 0 {
 		t.Fatalf("revoked peer remained in the device list: %v", got)
 	}
 	rejoin := dial(t, ctx, server.URL)
@@ -251,7 +351,7 @@ func TestEnrollmentTokenCannotWinTwice(t *testing.T) {
 	defer db.Close()
 	server := httptest.NewServer(newBroker(context.Background(), db, "", "").routes())
 	defer server.Close()
-	token, err := createInvite(db, time.Minute)
+	token, err := createInvite(db, time.Minute, "default")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +386,7 @@ func TestWolRelayAndStaleRejection(t *testing.T) {
 
 	controller, relayHost := identity(t), identity(t)
 	for _, d := range []testDevice{controller, relayHost} {
-		token, err := createInvite(db, time.Minute)
+		token, err := createInvite(db, time.Minute, "default")
 		if err != nil {
 			t.Fatal(err)
 		}

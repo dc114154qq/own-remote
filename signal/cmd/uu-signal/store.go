@@ -17,9 +17,8 @@ var encoding = base64.RawURLEncoding.Strict()
 var errEnrollment = errors.New("invalid or consumed enrollment")
 
 type device struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Online bool   `json:"online"`
+	ID    string `json:"id"`
+	Owner string `json:"owner"`
 }
 
 func randomToken(size int) (string, error) {
@@ -49,16 +48,19 @@ PRAGMA busy_timeout=5000;
 PRAGMA journal_mode=WAL;
 PRAGMA secure_delete=ON;
 CREATE TABLE IF NOT EXISTS devices (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, revoked INTEGER
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL DEFAULT 'default', created INTEGER NOT NULL, revoked INTEGER
 );
 CREATE TABLE IF NOT EXISTS invitations (
-    digest BLOB PRIMARY KEY, expires INTEGER NOT NULL
+    digest BLOB PRIMARY KEY, expires INTEGER NOT NULL, owner TEXT NOT NULL DEFAULT 'default'
 );
 CREATE TABLE IF NOT EXISTS audit (
     at INTEGER NOT NULL, event TEXT NOT NULL, device TEXT, peer TEXT
 );
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 `)
+	if err == nil {
+		err = migrateStore(db)
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -66,17 +68,45 @@ CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 	return db, nil
 }
 
-func createInvite(db *sql.DB, ttl time.Duration) (string, error) {
+func migrateStore(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, change := range []struct {
+		table, column, sql string
+		whenPresent        bool
+	}{
+		{"devices", "owner", "ALTER TABLE devices ADD COLUMN owner TEXT NOT NULL DEFAULT 'default'", false},
+		{"invitations", "owner", "ALTER TABLE invitations ADD COLUMN owner TEXT NOT NULL DEFAULT 'default'", false},
+		{"devices", "name", "ALTER TABLE devices DROP COLUMN name", true},
+	} {
+		var exists bool
+		err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`, change.table, change.column).Scan(&exists)
+		if err != nil {
+			return err
+		}
+		if exists == change.whenPresent {
+			if _, err := tx.Exec(change.sql); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func createInvite(db *sql.DB, ttl time.Duration, owner string) (string, error) {
 	token, err := randomToken(32)
 	if err != nil {
 		return "", err
 	}
 	digest := sha256.Sum256([]byte(token))
-	_, err = db.Exec(`INSERT INTO invitations(digest,expires) VALUES(?,?)`, digest[:], time.Now().Add(ttl).Unix())
+	_, err = db.Exec(`INSERT INTO invitations(digest,expires,owner) VALUES(?,?,?)`, digest[:], time.Now().Add(ttl).Unix(), owner)
 	return token, err
 }
 
-func enroll(ctx context.Context, db *sql.DB, id, name, token string) error {
+func enroll(ctx context.Context, db *sql.DB, id, token string) error {
 	digest := sha256.Sum256([]byte(token))
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -84,14 +114,15 @@ func enroll(ctx context.Context, db *sql.DB, id, name, token string) error {
 	}
 	defer tx.Rollback()
 	now := time.Now().Unix()
-	removed, err := tx.ExecContext(ctx, `DELETE FROM invitations WHERE digest=? AND expires>?`, digest[:], now)
+	var owner string
+	err = tx.QueryRowContext(ctx, `DELETE FROM invitations WHERE digest=? AND expires>? RETURNING owner`, digest[:], now).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errEnrollment
+	}
 	if err != nil {
 		return err
 	}
-	if count, err := removed.RowsAffected(); err != nil || count != 1 {
-		return errEnrollment
-	}
-	added, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO devices(id,name,created) VALUES(?,?,?)`, id, name, now)
+	added, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO devices(id,owner,created) VALUES(?,?,?)`, id, owner, now)
 	if err != nil {
 		return err
 	}
@@ -124,14 +155,14 @@ func revoke(db *sql.DB, id string) error {
 	return tx.Commit()
 }
 
-func registered(ctx context.Context, db *sql.DB, id string) (bool, error) {
-	var active bool
-	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND revoked IS NULL)`, id).Scan(&active)
-	return active, err
+func registeredOwner(ctx context.Context, db *sql.DB, id string) (string, error) {
+	var owner string
+	err := db.QueryRowContext(ctx, `SELECT owner FROM devices WHERE id=? AND revoked IS NULL`, id).Scan(&owner)
+	return owner, err
 }
 
 func devices(ctx context.Context, db *sql.DB) ([]device, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id,name FROM devices WHERE revoked IS NULL ORDER BY name,id`)
+	rows, err := db.QueryContext(ctx, `SELECT id,owner FROM devices WHERE revoked IS NULL ORDER BY owner,id`)
 	if err != nil {
 		return nil, err
 	}
@@ -139,12 +170,30 @@ func devices(ctx context.Context, db *sql.DB) ([]device, error) {
 	result := make([]device, 0)
 	for rows.Next() {
 		var item device
-		if err := rows.Scan(&item.ID, &item.Name); err != nil {
+		if err := rows.Scan(&item.ID, &item.Owner); err != nil {
 			return nil, err
 		}
 		result = append(result, item)
 	}
 	return result, rows.Err()
+}
+
+func assignOwner(db *sql.DB, owner string, ids []string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		result, err := tx.Exec(`UPDATE devices SET owner=? WHERE id=? AND revoked IS NULL`, owner, id)
+		if err != nil {
+			return err
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			return errors.New("active device not found")
+		}
+	}
+	return tx.Commit()
 }
 
 func prune(ctx context.Context, db *sql.DB) {

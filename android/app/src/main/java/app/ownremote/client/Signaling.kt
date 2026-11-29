@@ -112,9 +112,9 @@ internal class Signaling(
         }
     }
 
-    fun enroll(origin: String, name: String, token: String, result: (Boolean) -> Unit): Call {
+    fun enroll(origin: String, token: String, result: (Boolean) -> Unit): Call {
         val endpoint = parseOrigin(origin)
-        val requestBody = JSONObject().put("id", identity.id).put("name", name).put("token", token)
+        val requestBody = JSONObject().put("id", identity.id).put("name", "设备").put("token", token)
         val request = Request.Builder().url(endpoint + "/v1/enroll")
             .post(requestBody.toString().toRequestBody("application/json".toMediaType())).build()
         return http.newCall(request).also { call ->

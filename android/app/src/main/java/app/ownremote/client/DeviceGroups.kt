@@ -11,6 +11,8 @@ internal class DeviceGroups private constructor(
     val groups: List<DeviceGroup> get() = names.map { (id, name) -> DeviceGroup(id, name) }
         .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
 
+    val assignedPeers: Set<String> get() = assignments.keys
+
     fun groupFor(peer: String): DeviceGroup? = assignments[peer]?.let { id ->
         names[id]?.let { DeviceGroup(id, it) }
     }

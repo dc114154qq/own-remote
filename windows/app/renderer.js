@@ -230,6 +230,7 @@ function refreshRemoteAppButton(call) {
 async function fetchProfile() {
   const lockRevision = clientLockRevision;
   profile = await api.profile();
+  devices = profile.devices;
   if (clientLockRevision === lockRevision) setClientLockState(profile.clientLock);
   showLocalShortcutLabels();
   $('enrollment').hidden = !!profile.name || clientLocked();
@@ -967,6 +968,8 @@ async function submitGroupEdit(value) {
 function renderDevices() {
   if (!profile) return;
   const locked = clientLocked();
+  $('add-device').disabled = $('copy-local-id').disabled = locked;
+  if (locked) $('local-device-form').hidden = true;
   const { groups, assignments, favorites } = profile.deviceOrganization;
   const filter = $('device-group-filter');
   if (groupFilter !== 'all' && groupFilter !== '' && !Object.hasOwn(groups, groupFilter)) groupFilter = 'all';
@@ -984,7 +987,7 @@ function renderDevices() {
   if (!visible.length) {
     const empty = document.createElement('p');
     empty.className = 'muted';
-    empty.textContent = groupFilter === 'all' ? '登记其他设备后，可在这里查看。' : '这个分组还没有设备。';
+    empty.textContent = groupFilter === 'all' ? '点「添加设备」，填入对方客户端显示的设备 ID。' : '这个分组还没有设备。';
     container.replaceChildren(empty);
     return;
   }
@@ -1099,6 +1102,12 @@ function renderDevices() {
       renderDevices();
     }));
     actions.append(forget);
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.disabled = locked;
+    rename.textContent = '改名';
+    rename.addEventListener('click', () => showLocalDeviceForm(device));
+    actions.append(rename);
     const group = document.createElement('button');
     group.type = 'button';
     group.disabled = locked;
@@ -1158,6 +1167,16 @@ function iceConfiguration() {
   const urls = Array.isArray(profile.stuns) && profile.stuns.length ? profile.stuns : [profile.stun];
   const iceServers = urls.filter((url) => typeof url === 'string' && url.startsWith('stun:')).map((url) => ({ urls: url }));
   return { iceServers, bundlePolicy: 'max-bundle', rtcpMuxPolicy: 'require' };
+}
+
+function showLocalDeviceForm(device) {
+  $('pair-form').hidden = true;
+  const peer = $('local-device-peer');
+  peer.value = device?.id || '';
+  peer.readOnly = !!device;
+  $('local-device-name').value = device?.name || '';
+  $('local-device-form').hidden = false;
+  (device ? $('local-device-name') : peer).focus();
 }
 
 function routeAllowed(call) {
@@ -4512,6 +4531,7 @@ const events = {
   offline: () => {
     stopViewerAnnotation(current, true);
     if (profile) profile.ready = false;
+    devices = devices.map((device) => ({ ...device, online: false }));
     showConnection(false, '离线，正在重连');
     renderDevices();
   },
@@ -5551,6 +5571,19 @@ $('generate-pin').addEventListener('click', run(async () => {
   }, Math.max(0, expires - Date.now()));
 }));
 $('refresh').addEventListener('click', run(() => api.list()));
+$('copy-local-id').addEventListener('click', run(async () => {
+  await api.copyDeviceId();
+  notice('已复制本机设备 ID。');
+}));
+$('add-device').addEventListener('click', () => showLocalDeviceForm());
+$('cancel-local-device').addEventListener('click', () => { $('local-device-form').hidden = true; });
+$('local-device-form').addEventListener('submit', run(async (event) => {
+  event.preventDefault();
+  profile.hiddenDevices = await api.saveDevice({ peer: $('local-device-peer').value.trim(), name: $('local-device-name').value });
+  $('local-device-form').hidden = true;
+  groupFilter = 'all';
+  renderDevices();
+}));
 $('network-proxy').addEventListener('click', run(async () => {
   signalingProxyEditor ??= makeSignalingProxyEditor({ get: api.signalingProxy, test: api.testSignalingProxy,
     origin: () => profile?.name ? profile.origin : $('server').value.trim(), onError: errorMessage });

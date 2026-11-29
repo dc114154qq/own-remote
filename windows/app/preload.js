@@ -210,6 +210,8 @@ contextBridge.exposeInMainWorld('remote', Object.freeze({
   close: (id) => ipcRenderer.invoke('remote:close', id),
   forget: (value) => ipcRenderer.invoke('remote:forget', value),
   restoreDevice: (value) => ipcRenderer.invoke('remote:restore-device', value),
+  saveDevice: (value) => ipcRenderer.invoke('remote:save-device', value),
+  copyDeviceId: () => ipcRenderer.invoke('remote:copy-device-id'),
   requestCapture: (id, display, purpose) => ipcRenderer.invoke('remote:capture-request', { id, display, purpose }),
   abandonCapture: (id, display, purpose) => ipcRenderer.invoke('remote:capture-abandon', { id, display, purpose }),
   signal: (id, kind, payload) => ipcRenderer.invoke('remote:signal', { id, kind, payload }),

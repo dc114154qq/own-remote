@@ -83,28 +83,61 @@ internal class DeviceIdentity(context: Context) {
         })
     }
 
-    fun cachedDevices(origin: String): JSONObject? {
-        val stored = preferences.getString("device-list:$origin", null) ?: return null
-        val cache = runCatching { JSONObject(stored) }.getOrNull() ?: return null
-        return cache.takeIf { System.currentTimeMillis() - it.optLong("savedAt") in 0L until 86_400_000L }
+    private fun contactNames(origin: String): JSONObject {
+        val key = "contacts:$origin"
+        val saved = preferences.getString(key, null)
+        if (saved != null) return JSONObject(saved)
+
+        val prefixes = listOf("peer:$origin:", "fav:$origin:")
+        val ids = preferences.all.mapNotNull { (entry, value) ->
+            if (value != true) null else prefixes.firstOrNull { entry.startsWith(it) }?.let(entry::removePrefix)
+        }.toSet() + hiddenDevices(origin) + deviceGroups(origin).assignedPeers
+        val oldKey = "device-list:$origin"
+        val oldList = preferences.getString(oldKey, null)?.let {
+            runCatching { JSONObject(it).optJSONArray("devices") }.getOrNull()
+        }
+        val contacts = JSONObject()
+        for (peer in ids) {
+            if (validContact(peer)) contacts.put(peer, defaultContactName(peer))
+        }
+        if (oldList != null) for (index in 0 until oldList.length()) {
+            val entry = oldList.optJSONObject(index) ?: continue
+            val peer = entry.optString("id")
+            val label = entry.optString("name").filterNot(Char::isISOControl).trim().take(64)
+            if (contacts.has(peer) && label.isNotEmpty()) contacts.put(peer, label)
+        }
+        preferences.edit().putString(key, contacts.toString()).remove(oldKey).apply()
+        return contacts
     }
 
-    fun cacheDevices(origin: String, devices: JSONArray) {
-        val list = JSONArray()
-        for (index in 0 until minOf(devices.length(), 200)) {
-            val device = devices.optJSONObject(index) ?: continue
-            val peer = device.optString("id")
-            if (peer == id || !runCatching { fromBase64(peer, 32).size == 32 }.getOrDefault(false)) continue
-            list.put(JSONObject().put("id", peer)
-                .put("name", device.optString("name", "设备").filterNot(Char::isISOControl).take(64)))
-        }
-        val previous = cachedDevices(origin)
-        val now = System.currentTimeMillis()
-        if (previous != null && now - previous.optLong("savedAt") < 3_600_000L &&
-            previous.optJSONArray("devices")?.toString() == list.toString()) return
-        val cache = JSONObject().put("savedAt", now).put("devices", list)
-        preferences.edit().putString("device-list:$origin", cache.toString()).apply()
+    fun localDeviceIds(origin: String): List<String> {
+        val hidden = hiddenDevices(origin)
+        return contactNames(origin).keys().asSequence().filter { it !in hidden }.take(2000).toList()
     }
+
+    fun localDevices(origin: String, online: Set<String> = emptySet()): JSONObject {
+        val names = contactNames(origin)
+        val devices = JSONArray()
+        names.keys().forEach { peer ->
+            devices.put(JSONObject().put("id", peer).put("name", names.getString(peer)).put("online", peer in online))
+        }
+        return JSONObject().put("type", "devices").put("devices", devices)
+    }
+
+    fun saveContact(origin: String, peer: String, name: String): Boolean {
+        val label = name.trim()
+        require(validContact(peer))
+        require(label.length in 1..64 && label.none(Char::isISOControl))
+        val names = contactNames(origin)
+        require(names.has(peer) || names.length() < 200)
+        return preferences.edit().putString("contacts:$origin", names.put(peer, label).toString())
+            .putStringSet("hidden-devices:$origin", hiddenDevices(origin) - peer).commit()
+    }
+
+    fun validContact(peer: String): Boolean =
+        peer != id && runCatching { fromBase64(peer, 32).size == 32 }.getOrDefault(false)
+
+    private fun defaultContactName(peer: String) = "设备 · ${peer.takeLast(8)}"
 
     fun isTrusted(origin: String, peer: String): Boolean =
         preferences.getBoolean("peer:$origin:$peer", false)

@@ -7,10 +7,11 @@
 1. **准备服务器。** 使用一台配置了公网 IPv4 的 Debian 或 Ubuntu amd64 服务器和自己的域名。按[部署手册](deploy/README.md)配置 DNS、防火墙和证书，安装信令和 coturn。
 2. **下载客户端。** 在 GitHub 的 Releases 页面下载 Windows x64 便携 ZIP 和 Android ARM64 APK。Windows 解压后打开 `Own Remote.exe`，Android 安装签名版 APK。Android 需要 8.0 或更新版本。
 3. **登记电脑和手机。** 在部署服务器执行下方命令。每运行一次生成一枚新令牌，有效期 15 分钟、只能用一次。两端都填自己的服务器地址，例如 `https://signal.example.com:9443`，分别填写设备名和各自的令牌。Windows 点「登记设备」，Android 点「添加本机」。
-4. **配对。** 在要被控制的 Windows 电脑打开「设置 → 常规 → 本机被控」，开启被控后点「生成配对码」。从手机或另一台 Windows 的设备列表选中这台电脑，填写完整配对码，在被控电脑确认权限。勾选长期信任后，可以直接点设备连接。登记令牌和配对码分别在服务器和被控电脑生成，各用于自己的步骤。
+4. **添加远端设备。** 在被控 Windows 的「设置 → 常规 → 本机被控」复制本机设备 ID。到控制端的设备列表点「添加设备」，填入这个 ID 和一个方便辨认的名称。Android 的设备 ID 在「服务器与本机登记」里查看。
+5. **配对。** 在被控 Windows 开启被控并生成配对码。控制端点刚添加的设备，填入配对码，由被控电脑确认权限。勾选长期信任后，可从控制端列表一键连接。
 
 ```bash
-sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal invite -ttl 15m -db /var/lib/uu-signal/signaling.sqlite3
+sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal invite -owner my-devices -ttl 15m -db /var/lib/uu-signal/signaling.sqlite3
 ```
 
 ## 连接选项
@@ -38,7 +39,9 @@ Windows 窗口右上角和 Android「我的设备」旁有「检查更新」。�
 
 ## 数据与授权
 
-Windows 用 DPAPI 保护本机设备身份和配置，Android 用 Keystore 保护设备私钥。服务器将设备登记、邀请和审计事件保存在 SQLite。信令使用 HTTPS/WSS，客户端校验双方签名和 WebRTC 证书指纹，音视频与数据通过 WebRTC 加密。启用 TURN 时，中继可以看到网络地址、时间和流量大小。请把部署配置、设备数据库、证书和密钥留在各自设备或部署服务器上。
+设备名单、自定义名称、收藏和配对授权保存在各自客户端。共用信令服务器时，为每位使用者的设备使用同一个 `-owner`，不同使用者使用不同的 `-owner`。信令只按已知设备 ID 查询同组设备的在线状态，并拒绝跨组发起连接。服务器保存设备公钥标识、分组、登记令牌摘要和运行审计，用于认证、路由和撤销。
+
+Windows 用 DPAPI 保护本机设备身份和配置，Android 用 Keystore 保护设备私钥。信令使用 HTTPS/WSS，客户端校验双方签名和 WebRTC 证书指纹，音视频与数据通过 WebRTC 加密。启用 TURN 时，中继可以看到网络地址、时间和流量大小。请把部署配置、设备数据库、证书和密钥留在各自设备或部署服务器上。
 
 ## 许可证
 

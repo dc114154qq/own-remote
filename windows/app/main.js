@@ -1538,6 +1538,36 @@ function hiddenDeviceIds() {
   return profile.hiddenDevicesByOrigin?.[profile.origin] || [];
 }
 
+let onlineDeviceIds = new Set();
+const LOCAL_DEVICE_LIMIT = 200;
+
+function localDevices() {
+  const contacts = profile.contactsByOrigin?.[profile.origin] || {};
+  const organization = deviceOrganization();
+  const ids = new Set([
+    ...Object.keys(contacts), ...Object.keys(profile.trustedHosts), ...Object.keys(profile.trustedControllers),
+    ...organization.favorites, ...Object.keys(organization.assignments), ...hiddenDeviceIds()
+  ]);
+  return [...ids].filter((id) => canonicalPeer(id) && id !== profile.id).map((id) => {
+    const host = profile.trustedHosts[id];
+    const controller = profile.trustedControllers[id];
+    return { id, name: contacts[id] || '设备 · ' + id.slice(-8), online: ready && onlineDeviceIds.has(id),
+      paired: !!host, remembered: host?.remembered === true, permissions: host?.permissions,
+      authorizedPermissions: host?.authorizedPermissions, audioMode: savedAudioMode(id), macs: host?.macs || [],
+      trustedController: !!controller, controllerPermissions: controller?.permissions };
+  });
+}
+
+function requestDevicePresence() {
+  const hidden = new Set(hiddenDeviceIds());
+  const peers = localDevices().filter(({ id }) => !hidden.has(id)).slice(0, 2000).map(({ id }) => id);
+  return send({ type: 'list', peers });
+}
+
+function publishLocalDevices() {
+  announce('devices', { devices: localDevices() });
+}
+
 function checkedGroupName(value, groups, except) {
   const name = typeof value === 'string' ? value.trim() : '';
   if (!name || name.length > 24 || /\p{Cc}/u.test(name)) throw Error('填写 1–24 个字符的分组名称。');
@@ -1736,7 +1766,7 @@ function closeAfterSignalingLoss(message, localDisconnect) {
       controllerRecovery = {
         id, peer, permission, audioMode, expires, quickView: session.quickView,
         timeout: setTimeout(() => clearControllerRecovery('自动重连超时，请重新连接设备。'), SIGNALING_RECOVERY_MS),
-        poll: setInterval(() => { if (ready) send({ type: 'list' }); }, 1000)
+        poll: setInterval(() => { if (ready) requestDevicePresence(); }, 1000)
       };
     }
   }
@@ -1748,7 +1778,8 @@ function saveRemoteAuthorizationChange() {
   try { persistProfile(); } catch {
     announce('notice', { message: '该设备的授权已在本次运行中停用，无法保存设置。' });
   }
-  send({ type: 'list' });
+  publishLocalDevices();
+  requestDevicePresence();
 }
 
 function removeRememberedHost(peer) {
@@ -1861,13 +1892,13 @@ function finishCliDeviceQuery(devices) {
 }
 
 function queryCliDevices() {
-  if (!ready) return Promise.resolve(null);
+  if (!ready) return Promise.resolve(localDevices());
   if (cliDeviceQuery) return cliDeviceQuery.promise;
   const query = {};
   query.promise = new Promise((resolve) => { query.resolve = resolve; });
   cliDeviceQuery = query;
   query.timer = setTimeout(() => finishCliDeviceQuery(null), 3000);
-  try { if (!send({ type: 'list' })) finishCliDeviceQuery(null); }
+  try { if (!requestDevicePresence()) finishCliDeviceQuery(localDevices()); }
   catch { finishCliDeviceQuery(null); }
   return query.promise;
 }
@@ -1905,7 +1936,7 @@ async function dispatchCli({ command, deviceId }) {
     });
   }
   const cliDevices = await queryCliDevices();
-  if (!ready || !cliDevices || stopping) return cliResult(8, '信令设备列表暂不可用，请稍后重试。');
+  if (!cliDevices || stopping) return cliResult(8, '设备状态暂不可用，请稍后重试。');
   const hidden = new Set(hiddenDeviceIds());
   if (command === 'device-list') {
     const items = cliDevices.filter((device) => device.id !== profile.id && !hidden.has(device.id)).map((device) => {
@@ -2099,7 +2130,8 @@ async function permitHost(from, message, payload) {
           else delete profile.trustedControllers[from];
           throw error;
         }
-        send({ type: 'list' });
+        publishLocalDevices();
+        requestDevicePresence();
         if (activeFileSession?.role === 'host' && activeFileSession.peer === from &&
             !profile.trustedControllers[from]?.permissions.includes('files')) {
           closeFileSession('该设备的长期文件传输授权已结束。', true, false, 'authorization-revoked');
@@ -2310,7 +2342,8 @@ async function receiveSignal(from, message) {
           audioMode: session.recoverFrom ? savedAudioMode(from) : session.audioMode
         };
         persistProfile();
-        send({ type: 'list' });
+        publishLocalDevices();
+        requestDevicePresence();
       }
       session.reconnectable = remembered && payload.sessionReconnect === true;
       session.pairSecret = undefined;
@@ -2396,19 +2429,13 @@ async function connect() {
         clearTimeout(authDeadline);
         ready = true;
         announce('online');
-        send({ type: 'list' });
+        onlineDeviceIds = new Set();
+        requestDevicePresence();
       } else if (ready && packet.type === 'devices' && Array.isArray(packet.devices)) {
-        const devices = packet.devices.filter((device) => device && idPattern.test(device.id) && typeof device.name === 'string')
-          .map((device) => {
-            const host = profile.trustedHosts[device.id];
-            const controller = profile.trustedControllers[device.id];
-            return { id: device.id, name: device.name.slice(0, 80), online: !!device.online,
-              paired: !!host, remembered: host?.remembered === true, permissions: host?.permissions,
-              authorizedPermissions: host?.authorizedPermissions,
-              audioMode: savedAudioMode(device.id),
-              macs: host?.macs || [],
-              trustedController: !!controller, controllerPermissions: controller?.permissions };
-          });
+        const known = new Set(localDevices().map(({ id }) => id));
+        onlineDeviceIds = new Set(packet.devices.filter((entry) => entry?.online === true && known.has(entry.id))
+          .map(({ id }) => id));
+        const devices = localDevices();
         finishCliDeviceQuery(devices);
         announce('devices', { devices });
         if (hostRecovery && !devices.some((device) => device.id === hostRecovery.peer)) hostRecovery = undefined;
@@ -3187,6 +3214,7 @@ function bindIpc() {
       deviceShortcutsSupported,
       deviceOrganization: deviceOrganization(),
       hiddenDevices: hiddenDeviceIds(),
+      devices: localDevices(),
       privacyActive: Boolean(privacyScreen?.enabled),
       macs: getHostMacs().map((item) => item.mac),
       selectedDisplay, stuns: stunServers(profile.origin), displays: allDisplaysInfo()
@@ -3476,7 +3504,8 @@ function bindIpc() {
     const value = { ...profile, trustedHosts: { ...profile.trustedHosts, [peer]: { ...device, audioMode: mode } } };
     persistProfile(value);
     profile = value;
-    send({ type: 'list' });
+    publishLocalDevices();
+    requestDevicePresence();
     return mode;
   });
 
@@ -3534,7 +3563,8 @@ function bindIpc() {
     if (!valid.length) return false;
     profile.trustedHosts[peer] = { ...(profile.trustedHosts[peer] || {}), macs: valid };
     persistProfile();
-    send({ type: 'list' });
+    publishLocalDevices();
+    requestDevicePresence();
     return true;
   });
 
@@ -3607,7 +3637,7 @@ function bindIpc() {
     let status;
     try {
       const route = await signalingRoute(signalProxyPreference(), target);
-      try { status = await postEnrollment(target, { id: profile.id, name: label, token: invite }, route.agent); }
+      try { status = await postEnrollment(target, { id: profile.id, name: '设备', token: invite }, route.agent); }
       finally { route.agent?.destroy(); }
     } catch {
       throw Error('无法连接信令服务器，请检查地址和网络后重试。');
@@ -3625,7 +3655,29 @@ function bindIpc() {
     connect();
   });
 
-  handle('remote:list', () => send({ type: 'list' }));
+  handle('remote:list', requestDevicePresence);
+  handleSetting('remote:copy-device-id', () => {
+    if (!profile.name) throw Error('请先登记本机。');
+    clipboard.writeText(profile.id);
+  });
+  handleSetting('remote:save-device', ({ peer, name }) => {
+    if (!profile.name || !canonicalPeer(peer) || peer === profile.id) throw Error('请输入另一台设备的完整 ID。');
+    const label = typeof name === 'string' ? name.trim() : '';
+    if (!label || label.length > 64 || /\p{Cc}/u.test(label)) throw Error('请输入 1 至 64 个字符的设备名称。');
+    const contacts = profile.contactsByOrigin?.[profile.origin] || {};
+    const known = localDevices();
+    if (known.length >= LOCAL_DEVICE_LIMIT && !known.some(({ id }) => id === peer)) {
+      throw Error('本机设备列表已满。');
+    }
+    const hidden = hiddenDeviceIds().filter((id) => id !== peer);
+    const value = { ...profile, contactsByOrigin: { ...profile.contactsByOrigin, [profile.origin]: { ...contacts, [peer]: label } },
+      hiddenDevicesByOrigin: { ...profile.hiddenDevicesByOrigin, [profile.origin]: hidden } };
+    persistProfile(value);
+    profile = value;
+    publishLocalDevices();
+    requestDevicePresence();
+    return hidden;
+  });
   handleSetting('remote:proxy-config', (request) => {
     if (request === undefined) return publicProxy(signalProxyPreference());
     if (active || controllerRecovery) throw Error('请先结束远程会话，再修改网络代理。');
@@ -3949,7 +4001,10 @@ function bindIpc() {
     delete trustedHosts[peer];
     delete trustedControllers[peer];
     const hidden = [...new Set([...hiddenDeviceIds(), peer])];
+    const contacts = profile.contactsByOrigin?.[profile.origin] || {};
     const value = { ...profile, trustedHosts, trustedControllers,
+      contactsByOrigin: { ...profile.contactsByOrigin, [profile.origin]:
+        { ...contacts, [peer]: contacts[peer] || '设备 · ' + peer.slice(-8) } },
       hiddenDevicesByOrigin: { ...profile.hiddenDevicesByOrigin, [profile.origin]: hidden },
       videoQualityByOrigin: updateVideoQualityChoice(profile.videoQualityByOrigin, profile.origin, peer, null) };
     persistProfile(value);
@@ -3960,7 +4015,8 @@ function bindIpc() {
       activeFileSession.role === 'host' ? 'authorization-revoked' : undefined);
     if (controllerRecovery?.peer === peer) clearControllerRecovery(message);
     if (hostRecovery?.peer === peer) hostRecovery = undefined;
-    send({ type: 'list' });
+    publishLocalDevices();
+    requestDevicePresence();
     return hidden;
   });
   handleSetting('remote:restore-device', ({ peer }) => {
@@ -3972,7 +4028,8 @@ function bindIpc() {
       hiddenDevicesByOrigin: { ...profile.hiddenDevicesByOrigin, [profile.origin]: hidden } };
     persistProfile(value);
     profile = value;
-    send({ type: 'list' });
+    publishLocalDevices();
+    requestDevicePresence();
     return hidden;
   });
 
@@ -4032,11 +4089,13 @@ function bindIpc() {
 
 function createWindow() {
   win = new BrowserWindow({
-    title: 'Own Remote — 模仿 UU 远程体验的自托管 P2P 远程桌面（Windows / Android）', icon: APP_ICON, width: 1080, height: 800, minWidth: 720, minHeight: 640,
+    title: `Own Remote v${app.getVersion()} — 模仿 UU 远程体验的自托管 P2P 远程桌面（Windows / Android）`,
+    icon: APP_ICON, width: 1080, height: 800, minWidth: 720, minHeight: 640,
     autoHideMenuBar: true, backgroundColor: '#f3f5f9',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !app.isPackaged }
   });
 
+  win.on('page-title-updated', (event) => event.preventDefault());
   win.webContents.setWebRTCIPHandlingPolicy('default');
   win.webContents.setWindowOpenHandler(({ url, frameName, disposition }) => {
     if (url !== PREVIEW_WINDOW_URI || !PREVIEW_FRAME_PATTERN.test(frameName) || disposition !== 'new-window' ||

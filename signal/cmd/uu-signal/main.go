@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -28,7 +29,7 @@ func main() {
 func run(args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
-		case "invite", "revoke", "devices":
+		case "invite", "revoke", "devices", "assign-owner":
 			return admin(args[0], args[1:])
 		}
 	}
@@ -148,17 +149,27 @@ func admin(command string, args []string) error {
 	path := flags.String("db", "signal.sqlite", "SQLite database")
 	var ttl *time.Duration
 	var id *string
+	var owner *string
 	if command == "invite" {
 		ttl = flags.Duration("ttl", 15*time.Minute, "one-time token validity (1m to 24h)")
 	}
 	if command == "revoke" {
 		id = flags.String("id", "", "enrolled device ID")
 	}
+	if command == "invite" || command == "assign-owner" {
+		owner = flags.String("owner", "default", "private device group")
+	}
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 {
+	if command == "assign-owner" && flags.NArg() == 0 {
+		return errors.New("at least one device ID is required")
+	}
+	if command != "assign-owner" && flags.NArg() != 0 {
 		return errors.New("unexpected positional argument")
+	}
+	if owner != nil && !regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`).MatchString(*owner) {
+		return errors.New("owner must be 1 to 64 letters, digits, dashes or underscores")
 	}
 	db, err := openStore(*path)
 	if err != nil {
@@ -170,7 +181,7 @@ func admin(command string, args []string) error {
 		if *ttl < time.Minute || *ttl > 24*time.Hour {
 			return errors.New("invite TTL must be from 1m to 24h")
 		}
-		token, err := createInvite(db, *ttl)
+		token, err := createInvite(db, *ttl, *owner)
 		if err == nil {
 			fmt.Println(token)
 		}
@@ -180,6 +191,13 @@ func admin(command string, args []string) error {
 			return errors.New("invalid device ID")
 		}
 		return revoke(db, *id)
+	case "assign-owner":
+		for _, deviceID := range flags.Args() {
+			if _, ok := decodeToken(deviceID, 32); !ok {
+				return errors.New("invalid device ID")
+			}
+		}
+		return assignOwner(db, *owner, flags.Args())
 	default:
 		items, err := devices(context.Background(), db)
 		if err != nil {

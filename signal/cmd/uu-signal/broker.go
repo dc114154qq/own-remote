@@ -18,8 +18,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -37,12 +35,14 @@ type request struct {
 	Signature string    `json:"signature"`
 	To        string    `json:"to"`
 	Peer      string    `json:"peer"`
+	Peers     []string  `json:"peers"`
 	Session   string    `json:"session"`
 	Message   *envelope `json:"message"`
 }
 
 type peer struct {
 	id     string
+	owner  string
 	conn   *websocket.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -159,14 +159,13 @@ func (b *broker) enroll(w http.ResponseWriter, r *http.Request) {
 		writeHTTP(w, http.StatusBadRequest, map[string]string{"error": "invalid-request"})
 		return
 	}
-	form.Name = strings.TrimSpace(form.Name)
 	_, keyOK := decodeToken(form.ID, ed25519.PublicKeySize)
 	_, tokenOK := decodeToken(form.Token, 32)
-	if !keyOK || !tokenOK || form.Name == "" || utf8.RuneCountInString(form.Name) > 80 || strings.ContainsFunc(form.Name, unicode.IsControl) {
+	if !keyOK || !tokenOK {
 		writeHTTP(w, http.StatusBadRequest, map[string]string{"error": "invalid-request"})
 		return
 	}
-	switch err := enroll(r.Context(), b.db, form.ID, form.Name, form.Token); {
+	switch err := enroll(r.Context(), b.db, form.ID, form.Token); {
 	case errors.Is(err, errEnrollment):
 		writeHTTP(w, http.StatusForbidden, map[string]string{"error": "invalid-enrollment"})
 	case err != nil:
@@ -231,15 +230,15 @@ func (b *broker) serveWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close(websocket.StatusPolicyViolation, "authentication failed")
 		return
 	}
-	active, err := registered(ctx, b.db, msg.ID)
-	if err != nil || !active {
+	owner, err := registeredOwner(ctx, b.db, msg.ID)
+	if err != nil || owner == "" {
 		b.logAuthFailure(r)
 		_ = conn.Close(websocket.StatusPolicyViolation, "authentication failed")
 		return
 	}
 	cancel()
 	lifetime, closePeer := context.WithCancel(b.ctx)
-	p := &peer{id: msg.ID, conn: conn, ctx: lifetime, cancel: closePeer, queue: make(chan any, 128)}
+	p := &peer{id: msg.ID, owner: owner, conn: conn, ctx: lifetime, cancel: closePeer, queue: make(chan any, 128)}
 	p.queue <- map[string]string{"type": "ready"}
 	b.mu.Lock()
 	previous := b.clients[p.id]
@@ -267,7 +266,7 @@ func (b *broker) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch msg.Type {
 		case "list":
-			b.list(p)
+			b.list(p, msg.Peers)
 		case "send":
 			b.forward(p, msg.To, msg.Message)
 		case "turn":
@@ -366,16 +365,26 @@ func (b *broker) endRoom(id string) {
 	b.closed[id] = time.Now().Add(2 * time.Minute)
 }
 
-func (b *broker) list(p *peer) {
-	items, err := devices(p.ctx, b.db)
-	if err != nil {
-		p.error("unavailable", "")
+func (b *broker) list(p *peer, ids []string) {
+	if len(ids) > 2000 {
+		p.error("invalid-list", "")
 		return
 	}
+	type presence struct {
+		ID     string `json:"id"`
+		Online bool   `json:"online"`
+	}
+	items := make([]presence, 0, len(ids))
 	b.mu.Lock()
-	for i := range items {
-		other := b.clients[items[i].ID]
-		items[i].Online = other != nil && other.ctx.Err() == nil
+	if b.clients[p.id] == p && p.ctx.Err() == nil {
+		seen := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			other := b.clients[id]
+			if !seen[id] && other != nil && other != p && other.owner == p.owner && other.ctx.Err() == nil {
+				items = append(items, presence{ID: id, Online: true})
+				seen[id] = true
+			}
+		}
 	}
 	b.mu.Unlock()
 	p.send(map[string]any{"type": "devices", "devices": items})
@@ -441,7 +450,7 @@ func (b *broker) forward(p *peer, to string, env *envelope) {
 	}
 	b.mu.Lock()
 	other := b.clients[to]
-	if b.clients[p.id] != p || p.ctx.Err() != nil || other == nil || other.ctx.Err() != nil {
+	if b.clients[p.id] != p || p.ctx.Err() != nil || other == nil || other.owner != p.owner || other.ctx.Err() != nil {
 		b.mu.Unlock()
 		p.error("offline", env.Session)
 		return
@@ -570,14 +579,20 @@ func (b *broker) maintain() {
 			if err != nil {
 				continue
 			}
-			active := make(map[string]struct{}, len(items))
+			active := make(map[string]string, len(items))
 			for _, item := range items {
-				active[item.ID] = struct{}{}
+				active[item.ID] = item.Owner
 			}
 			b.mu.Lock()
 			for _, p := range checked {
-				if _, ok := active[p.id]; !ok && b.clients[p.id] == p {
+				if b.clients[p.id] != p {
+					continue
+				}
+				owner, enrolled := active[p.id]
+				if !enrolled {
 					b.disconnectLocked(p, "device-revoked")
+				} else if owner != p.owner {
+					b.disconnectLocked(p, "device-owner-changed")
 				}
 			}
 			b.mu.Unlock()

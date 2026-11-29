@@ -1,6 +1,6 @@
 # 部署信令与 TURN（Debian / Ubuntu amd64）
 
-部署后，客户端使用信令地址登记、获取设备列表并协商连接。客户端从设备间直连传输，或在双方启用回退时通过同一服务器上的 coturn 中继流量。
+部署后，客户端使用信令地址登记、查询已知设备的在线状态并协商连接。设备名单和名称由各客户端保存。客户端从设备间直连传输，或在双方启用回退时通过同一服务器上的 coturn 中继流量。
 
 ## 1. 配置域名与端口
 
@@ -32,10 +32,10 @@ go test ./...
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o uu-signal ./cmd/uu-signal
 ```
 
-将 `deploy/` 与下载的 `uu-signal-1.0.1-linux-amd64` 上传到服务器上的同一个部署目录。在该目录执行下方命令。如果使用自己编译的 `uu-signal`，把第一个参数替换为 `./uu-signal`。命令里的公网 IP 和域名都要换成真实部署值。可选用 `sudo ACME_EMAIL=you@example.com bash ...` 指定证书联系邮箱。
+将 `deploy/` 与信令二进制上传到服务器上的同一个部署目录。下方以二进制名 `uu-signal` 为例。命令里的公网 IP 和域名都要换成真实部署值。可选用 `sudo ACME_EMAIL=you@example.com bash ...` 指定证书联系邮箱。
 
 ```bash
-sudo bash deploy/install-linux.sh ./uu-signal-1.0.1-linux-amd64 203.0.113.10 signal.example.com turn.example.com
+sudo bash deploy/install-linux.sh ./uu-signal 203.0.113.10 signal.example.com turn.example.com
 ```
 
 脚本安装 coturn 和 Certbot，创建独立的低权限服务账户，生成 TURN 共享密钥，签发证书，并启用信令、中继、自动续期和证书检查。系统需有 `curl`、`openssl`、`iproute2` 与可访问的软件包仓库。脚本发现端口冲突或软件包计划会升级、删除既有依赖时会停止，终端会显示原因。
@@ -51,29 +51,32 @@ openssl s_client -connect turn.example.com:5349 -servername turn.example.com -ve
 
 ## 3. 设备登记与撤销
 
-在部署服务器上运行下方命令。每台设备使用单独的登记令牌。客户端的信令地址填 `https://signal.example.com:9443`，替换成实际信令域名，设备名自定。登记后按[配对步骤](../README.md#开始使用)在被控 Windows 生成配对码。
+在部署服务器上运行下方命令。每台设备使用单独的登记令牌。同一使用者的手机和电脑使用同一个 `-owner`。不同使用者各用一个独立值，例如 `family-a` 与 `family-b`。信令只转发同组设备之间的连接请求。客户端的信令地址填实际信令域名。登记后按[配对步骤](../README.md#开始使用)添加远端设备并在 Windows 确认配对。
 
 ```bash
-sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal invite -ttl 15m -db /var/lib/uu-signal/signaling.sqlite3
+sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal invite -owner my-devices -ttl 15m -db /var/lib/uu-signal/signaling.sqlite3
 sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal devices -db /var/lib/uu-signal/signaling.sqlite3
 sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal revoke -db /var/lib/uu-signal/signaling.sqlite3 -id DEVICE_ID
 ```
 
-`devices` 输出已登记设备。丢失设备时，把 `DEVICE_ID` 换成完整 ID 再执行 `revoke`。信令服务器会拒绝该设备再次认证，并结束它的活动会话。只想在一台客户端移除列表条目时，在该客户端点「删除设备」。
+`devices` 供服务器管理员核对登记的公钥 ID 和分组。丢失设备时，把 `DEVICE_ID` 换成完整 ID 再执行 `revoke`。信令服务器会拒绝该设备再次认证，并结束它的活动会话。只想在一台客户端移除列表条目时，在该客户端点「删除设备」。
 
 ## 4. 维护与升级
 
 - 数据库在 `/var/lib/uu-signal/signaling.sqlite3`。证书、续期配置和 TURN 密钥在 `/etc/uu-remote`，由部署脚本设置访问权限。TURN 按会话签发短期凭据，默认配置限制带宽和分配数，并阻止向私网、链路本地和多播地址转发。
 - 证书续期和检查由 `uu-remote-renew.timer`、`uu-remote-cert-check.timer` 执行。可用 `systemctl list-timers 'uu-remote-*'` 查看调度，用 `sudo journalctl -u uu-signal -u uu-coturn -n 100 --no-pager` 检查服务。
 - 安装 `sqlite3` 和 `age` 后，可运行 `sudo /usr/local/lib/uu-remote/backup.sh AGE_X25519_RECIPIENT /path/to/signaling-backup.age`。将接收方替换成你自己的 age 公钥，保存加密快照到独立备份位置。
-- 仅升级信令时，先备份 SQLite，并安排短暂中断。保留原二进制，替换服务使用的二进制并重启它，再复测健康检查。域名、证书、SQLite 和 TURN 配置继续使用现有文件。
+- 启用本地设备名单时，先升级所有客户端，再备份 SQLite 并停信令。新版保留已登记设备 ID，把旧登记和仍有效的旧令牌归到 `default` 组，删除服务器数据库中的旧设备名称。旧客户端无法从新版信令取得设备名单。已配对设备保留授权，未配对设备可按 ID 添加。保留原二进制及升级前的数据库备份。
+- 如果此前已多人共用，在停服期间用新版二进制给每位使用者的已有设备分组。例如，下方将两台设备移到 `family-a`。把 ID 换成同一使用者的设备。之后用同组发放新令牌。
 
 ```bash
 sudo cp -p /usr/local/lib/uu-remote/uu-signal /usr/local/lib/uu-remote/uu-signal.previous
-sudo install -m 0755 ./uu-signal-1.0.1-linux-amd64 /usr/local/lib/uu-remote/uu-signal.next
+sudo systemctl stop uu-signal
+sudo install -m 0755 ./uu-signal /usr/local/lib/uu-remote/uu-signal.next
+sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal.next assign-owner -db /var/lib/uu-signal/signaling.sqlite3 -owner family-a DEVICE_ID_1 DEVICE_ID_2
 sudo mv -f /usr/local/lib/uu-remote/uu-signal.next /usr/local/lib/uu-remote/uu-signal
-sudo systemctl restart uu-signal
+sudo systemctl start uu-signal
 curl --fail https://signal.example.com:9443/healthz
 ```
 
-需回退时，从 `uu-signal.previous` 安装到 `uu-signal.next`，再按上方步骤替换和重启。
+单人部署可跳过 `assign-owner`，继续使用 `default` 组。需回退到全局目录版时，先停服，从 `uu-signal.previous` 恢复原二进制并恢复升级前的 SQLite 备份，再启动服务。备份之后发生的服务器登记或撤销需要重新处理。

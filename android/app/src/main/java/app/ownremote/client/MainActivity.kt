@@ -326,6 +326,7 @@ open class MainActivity : Activity() {
     }
     private var reconnectDelayMs = 2_000L
     private var lastDevicesEvent: JSONObject? = null
+    private var onlineDeviceIds = emptySet<String>()
     private var groupFilter: String? = null
     private data class ReconnectRequest(
         val origin: String,
@@ -382,7 +383,7 @@ open class MainActivity : Activity() {
     }
     private val refresh = object : Runnable {
         override fun run() {
-            if (signaling.ready) signaling.send(JSONObject().put("type", "list"))
+            if (signaling.ready) requestDevicePresence()
             main.postDelayed(this, 5_000)
         }
     }
@@ -479,7 +480,7 @@ open class MainActivity : Activity() {
         updatePendingConnectionButton()
         status("正在确认电脑在线状态…")
         main.postDelayed(shortcutTimeout, 20_000L)
-        if (signaling.ready) signaling.send(JSONObject().put("type", "list"))
+        if (signaling.ready) requestDevicePresence()
     }
 
     private fun deviceShortcutPreflightError(target: DeviceShortcutTarget): String? =
@@ -668,6 +669,7 @@ open class MainActivity : Activity() {
         actions.addView(primaryButton("添加本机") { enrollmentDialog() }, weighted().apply { marginEnd = dp(6) })
         actions.addView(button("网络代理") { signalProxyDialog() }, weighted())
         serverSetupCard.addView(actions)
+        serverSetupCard.addView(button("查看本机设备 ID", ::showLocalDeviceId))
         serverSetupCard.addView(CheckBox(this).apply {
             text = "直连失败后允许服务器中继"
             isChecked = preferences.getBoolean("relay_fallback", false)
@@ -687,6 +689,7 @@ open class MainActivity : Activity() {
                 setTypeface(null, android.graphics.Typeface.BOLD)
                 setPadding(dp(2), 0, 0, 0)
             }, weighted())
+            addView(compactLightButton("添加设备") { editLocalDevice() })
             addView(compactLightButton("检查更新", ::checkAppUpdate))
         })
         devices = column()
@@ -3087,7 +3090,7 @@ open class MainActivity : Activity() {
                 }
                 enrollCall?.cancel()
                 status("正在注册本机")
-                enrollCall = signaling.enroll(origin, deviceName, token) { success ->
+                enrollCall = signaling.enroll(origin, token) { success ->
                     if (success) {
                         enrollmentComplete = true
                         preferences.edit().putBoolean("registered", true)
@@ -3115,14 +3118,23 @@ open class MainActivity : Activity() {
                     enrollmentComplete -> "本机已添加"
                     else -> shortcutPreflightError ?: ""
                 })
-                signaling.send(JSONObject().put("type", "list"))
+                requestDevicePresence()
             }
             "devices" -> {
-                event.optJSONArray("devices")?.let { identity.cacheDevices(activeOrigin, it) }
-                lastDevicesEvent = event
-                showDevices(event)
-                resumeAfterSignaling(event)
-                connectDeviceShortcut(event)
+                val entries = event.optJSONArray("devices") ?: return
+                val known = identity.localDeviceIds(activeOrigin).toSet()
+                onlineDeviceIds = buildSet {
+                    for (index in 0 until minOf(entries.length(), 2000)) {
+                        val device = entries.optJSONObject(index) ?: continue
+                        val peer = device.optString("id")
+                        if (device.opt("online") == true && peer in known) add(peer)
+                    }
+                }
+                val local = identity.localDevices(activeOrigin, onlineDeviceIds)
+                lastDevicesEvent = local
+                showDevices(local)
+                resumeAfterSignaling(local)
+                connectDeviceShortcut(local)
             }
             "message" -> event.optJSONObject("message")?.let {
                 val from = event.optString("from")
@@ -3166,10 +3178,62 @@ open class MainActivity : Activity() {
         }
     }
 
+    private fun requestDevicePresence() {
+        val peers = identity.localDeviceIds(activeOrigin)
+        signaling.send(JSONObject().put("type", "list").put("peers", org.json.JSONArray(peers)))
+    }
+
+    private fun showLocalDeviceId() {
+        AlertDialog.Builder(this).setTitle("本机设备 ID").setMessage(identity.id)
+            .setNegativeButton("关闭", null)
+            .setPositiveButton("复制设备 ID") { _, _ ->
+                val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Own Remote 设备 ID", identity.id))
+            }.show()
+    }
+
+    private fun editLocalDevice(peer: String? = null, friendlyName: String = "") {
+        if (!preferences.getBoolean("registered", false) || activeOrigin.isEmpty()) {
+            showNotice("请先登记本机，再添加远端设备")
+            return
+        }
+        val origin = activeOrigin
+        val content = column(dp(16))
+        val remoteId = field("对方客户端显示的设备 ID", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+        val alias = field("本机显示名称", InputType.TYPE_CLASS_TEXT).apply { setText(friendlyName) }
+        if (peer == null) content.addView(remoteId)
+        content.addView(alias)
+        val dialog = AlertDialog.Builder(this).setTitle(if (peer == null) "添加设备" else "修改设备名称")
+            .setView(content).setNegativeButton("取消", null).setPositiveButton("保存", null).show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (origin != activeOrigin) {
+                dialog.dismiss()
+                return@setOnClickListener
+            }
+            val target = peer ?: remoteId.text.toString().trim()
+            if (!identity.validContact(target)) {
+                remoteId.error = "请输入另一台设备的完整 ID"
+                return@setOnClickListener
+            }
+            val name = alias.text.toString().trim()
+            if (name.length !in 1..64 || name.any(Char::isISOControl)) {
+                alias.error = "请输入 1 至 64 个字符的设备名称"
+                return@setOnClickListener
+            }
+            if (!runCatching { identity.saveContact(origin, target, name) }.getOrDefault(false)) {
+                showNotice("无法保存设备，请检查本机设备列表是否已满")
+                return@setOnClickListener
+            }
+            groupFilter = null
+            refreshGroups(origin)
+            if (signaling.ready) requestDevicePresence()
+            dialog.dismiss()
+        }
+    }
+
     private fun showCachedDevices() {
-        val cached = identity.cachedDevices(activeOrigin)
-        if (cached != null) showDevices(cached, cached = true)
-        else devices.removeAllViews()
+        onlineDeviceIds = emptySet()
+        showDevices(identity.localDevices(activeOrigin), cached = true)
     }
 
     private fun showDevices(event: JSONObject, cached: Boolean = false) {
@@ -3436,7 +3500,7 @@ open class MainActivity : Activity() {
             devices.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
         }
         if (visible.isEmpty()) {
-            val message = if (groupFilter == null) "另一台设备添加后会出现在这里" else "这个分组还没有设备"
+            val message = if (groupFilter == null) "点「添加设备」，填入对方客户端显示的设备 ID" else "这个分组还没有设备"
             devices.addView(label(message, 14f).apply {
                 setTextColor(screenMuted)
                 gravity = Gravity.CENTER
@@ -3451,8 +3515,12 @@ open class MainActivity : Activity() {
 
     private fun refreshGroups(origin: String) {
         if (origin != activeOrigin) return
-        val live = lastDevicesEvent
-        if (live != null) showDevices(live) else showCachedDevices()
+        if (lastDevicesEvent == null) showCachedDevices()
+        else {
+            val local = identity.localDevices(origin, onlineDeviceIds)
+            lastDevicesEvent = local
+            showDevices(local)
+        }
     }
 
     private fun showRemovedDevices(origin: String, removed: List<Pair<String, String>>) {
@@ -3463,6 +3531,7 @@ open class MainActivity : Activity() {
                     if (identity.restoreDevice(origin, removed[index].first)) {
                         groupFilter = null
                         refreshGroups(origin)
+                        if (signaling.ready) requestDevicePresence()
                     } else showNotice("无法恢复设备，请重试")
                 }
             }.setNegativeButton("取消", null).show()
@@ -3638,6 +3707,10 @@ open class MainActivity : Activity() {
         var audioMode = identity.savedAudioMode(origin, peer)
         dialogContent.addView(audioModeChoices(audioMode) { audioMode = it })
         dialogContent.addView(button("实体键盘映射") { physicalKeyboardDialog(origin, peer) })
+        dialogContent.addView(button("修改设备名称") {
+            deviceSettingsDialog?.dismiss()
+            editLocalDevice(peer, friendlyName)
+        })
         val wirelessDisplayBtn = if (online && remembered != null && remembered.input) {
             Button(this).apply { text = "作为 Windows 无线副屏连接" }
         } else null
@@ -3764,7 +3837,7 @@ open class MainActivity : Activity() {
         if (origin == activeOrigin) {
             if (!saved) showNotice("无法保存设备授权变更，请重试")
             refreshGroups(origin)
-            if (signaling.ready) signaling.send(JSONObject().put("type", "list"))
+            if (signaling.ready) requestDevicePresence()
         }
         return saved
     }
@@ -3961,7 +4034,7 @@ open class MainActivity : Activity() {
                 ::videoDeliveryUpdated, ::hostVideoUpdated, ::iceDiagnosticsUpdated,
                 ::displaysReceived, ::displaySwitchUpdated, ::privacyStateReceived, ::hostMacsReceived, ::powerResultReceived,
                 ::quickLatencyUpdated,
-                { signaling.send(JSONObject().put("type", "list")) },
+                { requestDevicePresence() },
                 ::showTransferStatus, { offer -> session?.takeIf { isOwner() }?.let { confirmIncoming(it, offer) } },
                 { reason -> if (fileOnly) endedFileSession(session, reason) else ended(reason) },
                 factory,
@@ -4448,7 +4521,7 @@ open class MainActivity : Activity() {
             lobbyView.visibility = View.VISIBLE
             if (attempt == null) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             status(reason)
-            if (signaling.ready) signaling.send(JSONObject().put("type", "list"))
+            if (signaling.ready) requestDevicePresence()
         }
     }
 
@@ -4506,7 +4579,7 @@ open class MainActivity : Activity() {
             updateSessionBackCallback()
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             status(reason)
-            if (signaling.ready) signaling.send(JSONObject().put("type", "list"))
+            if (signaling.ready) requestDevicePresence()
             if (wasMiniature && isInPictureInPictureMode && !isFinishing) finish()
         }
     }
@@ -6731,7 +6804,7 @@ open class MainActivity : Activity() {
         }
         attempt?.refreshClipboardImages()
         startDefaultNetworkObserver()
-        if ((shortcutTarget != null || lastDevicesEvent != null) && signaling.ready) signaling.send(JSONObject().put("type", "list"))
+        if ((shortcutTarget != null || lastDevicesEvent != null) && signaling.ready) requestDevicePresence()
     }
 
     override fun onDestroy() {

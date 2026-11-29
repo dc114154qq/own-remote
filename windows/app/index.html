@@ -246,14 +246,23 @@
         <div class="section-heading uu-panel-header">
           <div>
             <h2 id="uu-devices-heading">全部设备</h2>
-            <p class="muted uu-panel-sub">已登记的个人设备列表，在线且已信任的设备可一键 UDP 直连</p>
+            <p class="muted uu-panel-sub">设备名单保存在本机，已授权的在线设备可以一键连接</p>
           </div>
           <div class="controls">
             <label class="select-label">分组<select id="device-group-filter"></select></label>
             <button id="manage-device-groups" type="button">管理分组</button>
+            <button id="add-device" type="button">添加设备</button>
             <button id="refresh" type="button">刷新</button>
           </div>
         </div>
+        <form id="local-device-form" class="form connect-form uu-pair-card" hidden>
+          <label>设备 ID<input id="local-device-peer" autocomplete="off" spellcheck="false" maxlength="43" required></label>
+          <label>本机显示名称<input id="local-device-name" maxlength="64" required></label>
+          <div class="controls">
+            <button type="submit" class="uu-primary-btn">保存设备</button>
+            <button id="cancel-local-device" type="button">取消</button>
+          </div>
+        </form>
         <div id="devices"></div>
         <details id="removed-devices" hidden>
           <summary id="removed-devices-heading">已删除设备</summary>
@@ -307,6 +316,7 @@
                   <span id="hosting-state" class="uu-host-state-text">已关闭</span>
                 </div>
                 <p id="local-id" class="identifier"></p>
+                <button id="copy-local-id" type="button">复制本机设备 ID</button>
               </div>
               <div class="controls">
                 <label class="select-label">默认主屏<select id="display"></select></label>

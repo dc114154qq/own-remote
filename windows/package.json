@@ -1,6 +1,6 @@
 {
   "name": "own-remote-windows",
-  "version": "0.2.53",
+  "version": "1.0.0",
   "private": true,
   "description": "Own Remote Windows 客户端",
   "main": "app/main.js",

@@ -11,8 +11,8 @@ android {
         applicationId = "app.ownremote.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 57
-        versionName = "0.2.53"
+        versionCode = 58
+        versionName = "1.0.0"
         ndk {
             abiFilters.add("arm64-v8a")
         }

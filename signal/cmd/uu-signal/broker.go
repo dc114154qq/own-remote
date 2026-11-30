@@ -33,6 +33,7 @@ type request struct {
 	Type      string    `json:"type"`
 	ID        string    `json:"id"`
 	Signature string    `json:"signature"`
+	Mode      string    `json:"mode,omitempty"`
 	To        string    `json:"to"`
 	Peer      string    `json:"peer"`
 	Peers     []string  `json:"peers"`
@@ -47,6 +48,7 @@ type peer struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	queue  chan any
+	boot   bool
 }
 
 type room struct {
@@ -225,7 +227,12 @@ func (b *broker) serveWS(w http.ResponseWriter, r *http.Request) {
 	msg, err := readRequest(ctx, conn)
 	key, ok := decodeToken(msg.ID, ed25519.PublicKeySize)
 	sig, valid := decodeToken(msg.Signature, ed25519.SignatureSize)
-	if err != nil || msg.Type != "auth" || !ok || !valid || !ed25519.Verify(key, []byte("uu-auth-v1\n"+nonce), sig) {
+	boot := msg.Mode == "windows-boot"
+	prefix := "uu-auth-v1\n"
+	if boot {
+		prefix = "uu-windows-boot-auth-v1\n"
+	}
+	if err != nil || msg.Type != "auth" || msg.Mode != "" && !boot || !ok || !valid || !ed25519.Verify(key, []byte(prefix+nonce), sig) {
 		b.logAuthFailure(r)
 		_ = conn.Close(websocket.StatusPolicyViolation, "authentication failed")
 		return
@@ -238,11 +245,21 @@ func (b *broker) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	cancel()
 	lifetime, closePeer := context.WithCancel(b.ctx)
-	p := &peer{id: msg.ID, owner: owner, conn: conn, ctx: lifetime, cancel: closePeer, queue: make(chan any, 128)}
+	p := &peer{id: msg.ID, owner: owner, conn: conn, ctx: lifetime, cancel: closePeer, queue: make(chan any, 128), boot: boot}
 	p.queue <- map[string]string{"type": "ready"}
 	b.mu.Lock()
 	previous := b.clients[p.id]
+	if boot && previous != nil && previous.ctx.Err() == nil {
+		b.mu.Unlock()
+		closePeer()
+		_ = conn.Close(websocket.StatusPolicyViolation, "device already online")
+		return
+	}
 	b.clients[p.id] = p
+	if previous != nil && previous.boot && !boot {
+		b.disconnectLocked(previous, "windows-desktop-ready")
+		previous = nil
+	}
 	b.mu.Unlock()
 	if previous != nil {
 		previous.cancel()

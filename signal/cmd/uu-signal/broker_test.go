@@ -84,6 +84,67 @@ func signEnvelope(from testDevice, to, kind, session, body string) envelope {
 	return envelope{Kind: kind, Session: session, Body: enc, Signature: encoding.EncodeToString(ed25519.Sign(from.key, []byte(message)))}
 }
 
+func TestWindowsDesktopTakesOverBootPresence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	db, err := openStore(filepath.Join(t.TempDir(), "boot.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	b := newBroker(ctx, db, "", "")
+	server := httptest.NewServer(b.routes())
+	defer server.Close()
+	host, controller := identity(t), identity(t)
+	for _, device := range []testDevice{host, controller} {
+		token, err := createInvite(db, time.Minute, "boot-test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := postEnrollment(t, server.URL, device, token); got != http.StatusOK {
+			t.Fatalf("enroll: %d", got)
+		}
+	}
+	connect := func(device testDevice, boot bool, wantReady bool) *websocket.Conn {
+		conn := dial(t, ctx, server.URL)
+		nonce := expect(t, ctx, conn, "challenge")["nonce"].(string)
+		prefix, mode := "uu-auth-v1\n", ""
+		if boot {
+			prefix, mode = "uu-windows-boot-auth-v1\n", "windows-boot"
+		}
+		send(t, ctx, conn, request{Type: "auth", ID: device.id, Mode: mode,
+			Signature: encoding.EncodeToString(ed25519.Sign(device.key, []byte(prefix+nonce)))})
+		if wantReady {
+			expect(t, ctx, conn, "ready")
+		} else if _, _, err := conn.Read(ctx); err == nil {
+			t.Fatal("boot connection displaced the active desktop")
+		}
+		return conn
+	}
+	boot := connect(host, true, true)
+	viewer := connect(controller, false, true)
+	session, err := randomToken(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer := signEnvelope(controller, host.id, "offer", session, fmt.Sprintf(`{"issuedAt":%d}`, time.Now().UnixMilli()))
+	send(t, ctx, viewer, request{Type: "send", To: host.id, Message: &offer})
+	expect(t, ctx, boot, "message")
+	desktop := connect(host, false, true)
+	ended := expect(t, ctx, viewer, "session-ended")
+	if ended["reason"] != "windows-desktop-ready" || ended["session"] != session {
+		t.Fatalf("wrong handoff: %v", ended)
+	}
+	connect(host, true, false)
+	session, err = randomToken(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer = signEnvelope(controller, host.id, "offer", session, fmt.Sprintf(`{"issuedAt":%d}`, time.Now().UnixMilli()))
+	send(t, ctx, viewer, request{Type: "send", To: host.id, Message: &offer})
+	expect(t, ctx, desktop, "message")
+}
+
 func TestLegacyStoreMigrationKeepsIdentityAndEnrollment(t *testing.T) {
 	ctx := context.Background()
 	file := filepath.Join(t.TempDir(), "legacy.sqlite")

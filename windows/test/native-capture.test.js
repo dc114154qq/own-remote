@@ -19,7 +19,7 @@ test('the signed answer and UDP startup do not wait for native capture configura
   const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
   const functions = source.slice(source.indexOf('function syncHostCursor('), source.indexOf('async function restoreHostVideo(')) +
     source.slice(source.indexOf('async function openHostNativeCapture('), source.indexOf('async function applyHostScreenMode(')) +
-    source.slice(source.indexOf('async function startHost('), source.indexOf('const events = {'));
+    source.slice(source.indexOf('function createLockedMedia('), source.indexOf('const events = {'));
   for (const outcome of ['silent', 'audio', 'failed', 'obsolete-display']) {
     const audioRequested = outcome !== 'silent';
     const video = { kind: 'video', readyState: 'live', stop() { this.readyState = 'ended'; } };
@@ -139,6 +139,65 @@ test('switching the capture source reuses the cursor channel and retains the app
     assert.deepEqual(stopped, [failure === null ? 'fallback' : 'new-capture'], failure);
     assert.equal(call.nativeCapture?.track, failure === null ? native : undefined, failure);
   }
+});
+
+test('locking an established host releases desktop capture and restores media on the same senders after unlock', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
+  const functions = source.slice(source.indexOf('function watchHostAudioTrack('), source.indexOf('async function startHost('));
+  const track = () => ({
+    enabled: true, readyState: 'live', addEventListener() {},
+    stop() { this.readyState = 'ended'; }
+  });
+  const stream = (video, audio) => ({
+    getTracks: () => [video, audio], getVideoTracks: () => [video], getAudioTracks: () => [audio]
+  });
+  const sender = (initial) => ({ track: initial, async replaceTrack(next) { this.track = next; } });
+  const original = stream(track(), track());
+  const placeholder = stream(track(), track());
+  const resumed = stream(track(), track());
+  const call = {
+    id: 'desktop', hostSecureDesktop: true, descriptionApplied: true, desktopRevision: 1,
+    local: original, videoSender: sender(original.getVideoTracks()[0]), audioSender: sender(original.getAudioTracks()[0])
+  };
+  const messages = [];
+  let placeholderClosed = false;
+  let nativeClosed = false;
+  const sandbox = {
+    current: call,
+    createLockedMedia(withAudio) {
+      assert.equal(withAudio, true);
+      return { stream: placeholder, close() { placeholderClosed = true; } };
+    },
+    async acquireCapture(_, audio) {
+      assert.equal(call.hostSecureDesktop, false);
+      assert.equal(audio, true);
+      return resumed;
+    },
+    watchHostVideoTrack() {}, setHostEncoding: async () => {}, autoQuality: {},
+    syncHostCursor() {}, sendHostDisplays() {}, sendData(_, message) { messages.push(message); },
+    async closeHostNativeCapture() { nativeClosed = true; },
+    api: { close() { assert.fail('The WebRTC session must remain established'); } }
+  };
+  const { showLockedMedia, resumeLockedCapture } = vm.runInNewContext(
+    functions + '\n({ showLockedMedia, resumeLockedCapture })', sandbox);
+  const video = call.videoSender;
+  const audio = call.audioSender;
+  await showLockedMedia(call);
+  assert.equal(nativeClosed, true);
+  assert.equal(video.track, placeholder.getVideoTracks()[0]);
+  assert.equal(audio.track, placeholder.getAudioTracks()[0]);
+  assert.ok(original.getTracks().every((item) => !item.enabled && item.readyState === 'ended'));
+  await resumeLockedCapture(call);
+  assert.equal(video.track, placeholder.getVideoTracks()[0]);
+  call.hostSecureDesktop = false;
+  call.desktopRevision++;
+  await resumeLockedCapture(call);
+  assert.equal(video.track, resumed.getVideoTracks()[0]);
+  assert.equal(audio.track, resumed.getAudioTracks()[0]);
+  assert.ok(resumed.getTracks().every((item) => item.enabled));
+  assert.equal(placeholderClosed, true);
+  assert.equal(call.lockedMedia, undefined);
+  assert.equal(JSON.stringify(messages), '[{"type":"secure-desktop-state","locked":false}]');
 });
 
 function fixture(maxFps) {

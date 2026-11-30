@@ -179,6 +179,18 @@ internal class RemoteSession(
     private var pendingNetworkHandoff: Long? = null
     private val pendingNetworkHandoffTimer = Runnable { startPendingNetworkHandoff() }
     private var permittedInput = false
+    private var windowsLocked = false
+    var windowsBoot = false
+        private set
+    private var windowsSignInAvailable = false
+    private var waitingForWindowsSignIn = false
+    private val windowsSignInTimeout = Runnable {
+        if (waitingForWindowsSignIn && !closed && windowsLocked) {
+            waitingForWindowsSignIn = false
+            identity.saveWindowsPassword(origin, peer, null)
+            onPowerResult("windows-sign-in-timeout", false)
+        }
+    }
     private var atomicKeyChords = false
     private var preciseTrackpad = false
     private var motionChannel: DataChannel? = null
@@ -546,8 +558,13 @@ internal class RemoteSession(
                             "privacy-state" -> if (size <= 96 && message.opt("enabled") is Boolean) {
                                 onPrivacyState(message.optBoolean("enabled"), message.optBoolean("failed"))
                             }
-                            "secure-desktop-state" -> if (size <= 96 && message.has("locked")) {
-                                onSecureDesktopState(message.optBoolean("locked", false))
+                            "secure-desktop-state" -> if (size <= 96) {
+                                (message.opt("locked") as? Boolean)?.let { updateSecureDesktop(it, message.opt("canSignIn") == true) }
+                            }
+                            "windows-sign-in-result" -> if (size <= 80 && waitingForWindowsSignIn && message.opt("accepted") == false) {
+                                waitingForWindowsSignIn = false
+                                main.removeCallbacks(windowsSignInTimeout)
+                                onPowerResult("windows-sign-in", false)
                             }
                             "host-info" -> receiveHostInfo(message)
                             "host-video-stats" -> if (size <= 260 && channelReady() && answered) receiveHostVideo(message)
@@ -613,6 +630,7 @@ internal class RemoteSession(
                         return
                     }
                     val reason = when {
+                        !answered && body.opt("reason") == "windows-locked" -> "被控电脑已锁定，请在电脑上解锁 Windows 后重试"
                         fileOnly && !answered -> "Windows 未接受文件传输"
                         tcpOnly && !answered -> "Windows 未接受独立端口映射"
                         !answered -> directHostNoAnswer
@@ -640,9 +658,40 @@ internal class RemoteSession(
         boundAnswer?.takeIf { sessionEstablished && rememberedGrant && supportsSessionReconnect && !closed }
             ?.let { SessionPermissions.fromScopes(it.permissions) }
 
-    fun canInput(): Boolean =
+    private fun permittedLiveInput(): Boolean =
         permittedInput && !viewOnlyOverride && !pictureInPicture && pendingDisplaySwitch == null &&
             !screenModes.blocksInput && channelReady()
+
+    fun canInput(): Boolean = !windowsLocked && permittedLiveInput()
+
+    private fun updateSecureDesktop(locked: Boolean, canSignIn: Boolean) {
+        val available = locked && canSignIn && rememberedGrant
+        if (dataOnly || androidShareHost || windowsLocked == locked && windowsSignInAvailable == available) return
+        windowsLocked = locked
+        windowsSignInAvailable = available
+        if (!locked) {
+            waitingForWindowsSignIn = false
+            main.removeCallbacks(windowsSignInTimeout)
+        }
+        if (locked) {
+            physicalKeyboard.clear()
+            discardMove()
+            discardTrackpadHistory()
+            resetHover()
+            pointerButtons = 0
+            releaseGamepad()
+            invalidateViewingInk()
+            files?.rejectPendingOffers()
+        }
+        clipboardRevision++
+        clipboardImages?.refresh()
+        files?.allow(permittedFiles && routeAllowed() && !windowsLocked)
+        files?.refreshBrowse()
+        refreshRemoteAppAccess()
+        refreshScreenModeAccess()
+        tcpMapping?.refresh()
+        onSecureDesktopState(locked)
+    }
 
     fun canEnterPictureInPicture(): Boolean = !dataOnly && sessionEstablished && channelReady() &&
         !offerInFlight && pendingDisplaySwitch == null && !screenModes.blocksInput
@@ -882,7 +931,7 @@ internal class RemoteSession(
         onQualityResult(result, note)
     }
 
-    fun canUseClipboard(): Boolean = permittedClipboard && !isViewingOnly() && !pictureInPicture &&
+    fun canUseClipboard(): Boolean = permittedClipboard && !windowsLocked && !isViewingOnly() && !pictureInPicture &&
         sessionEstablished && channelReady()
 
     fun sendClipboard(text: String): Boolean {
@@ -1087,9 +1136,23 @@ internal class RemoteSession(
 
     fun sendPowerAction(action: String): Boolean {
         val channel = inputChannel ?: return false
-        if (!canInput() || action !in setOf("lock", "cad", "restart", "shutdown") || channel.bufferedAmount() > 32_768) return false
+        if (!permittedLiveInput() || windowsLocked && action != "cad" ||
+            action !in setOf("lock", "cad", "restart", "shutdown") || channel.bufferedAmount() > 32_768) return false
         val body = JSONObject().put("type", "power").put("action", action)
         return sendInputPacket(body)
+    }
+
+    fun canSignInToWindows(): Boolean = windowsLocked && windowsSignInAvailable && rememberedGrant &&
+        permittedLiveInput() && !waitingForWindowsSignIn
+
+    fun sendWindowsSignIn(password: String): Boolean {
+        if (!validWindowsPassword(password) || !canSignInToWindows() ||
+            (inputChannel?.bufferedAmount() ?: Long.MAX_VALUE) > 32_768) return false
+        if (!sendInputPacket(JSONObject().put("type", "windows-sign-in").put("password", password))) return false
+        waitingForWindowsSignIn = true
+        main.removeCallbacks(windowsSignInTimeout)
+        main.postDelayed(windowsSignInTimeout, 15_000)
+        return true
     }
 
     private fun receiveHostInfo(message: JSONObject) {
@@ -1650,11 +1713,11 @@ internal class RemoteSession(
     fun releaseGamepad() { releaseGamepadState() }
 
     fun canTransfer() = networkHandoff == null && routeAllowed() && files?.available() == true &&
-        !isViewingOnly() && (!fileOnly || answered && currentlyConnected && !recovering)
+        !windowsLocked && !isViewingOnly() && (!fileOnly || answered && currentlyConnected && !recovering)
 
     private fun fileBrowseTransportReady() = !closed && sessionEstablished && answered && currentlyConnected &&
         !recovering && !offerInFlight && networkHandoff == null && routeAllowed() &&
-        permittedFiles && !isViewingOnly() && !pictureInPicture
+        permittedFiles && !windowsLocked && !isViewingOnly() && !pictureInPicture
 
     fun canBrowseFiles() = canTransfer() && fileBrowseTransportReady() && files?.browseReady() == true
 
@@ -1692,6 +1755,7 @@ internal class RemoteSession(
     }
 
     fun close(notifyPeer: Boolean = true, reason: String = "已断开") {
+        main.removeCallbacks(windowsSignInTimeout)
         if (closed) return
         try {
             try {
@@ -1891,6 +1955,9 @@ internal class RemoteSession(
             cursorOverlay == true, maxCustomBitrate as? Int, qualityPresets == true)
         val remembered = body.opt("remembered") as? Boolean
         val proof = if (body.has("proof")) body.get("proof") as String else null
+        val boot = body.opt("windowsBoot") == true
+        if (boot) require(!dataOnly && !androidShare && peerWasPinned && remembered == true && proof == null &&
+            recoverFrom == null && granted.all { it == "view" || it == "input" })
         if (fileOnly) require(remembered == true && proof == null && identity.allowsStandaloneFiles(origin, peer))
         if (tcpOnly) require(remembered == true && proof == null && identity.quickPermissions(origin, peer)?.input == true)
         if (viewingConnection) require(remembered == true && proof == null && peerWasPinned)
@@ -1920,6 +1987,7 @@ internal class RemoteSession(
                     }
                     offeredStartupQuality = null
                     rememberedGrant = remembered == true
+                    windowsBoot = boot
                     supportsSessionReconnect = body.opt("sessionReconnect") == true
                     androidShareHost = androidShare
                     androidPlaybackAudio = androidPlayback
@@ -1939,7 +2007,7 @@ internal class RemoteSession(
                     }
                     pairingSecret?.fill(0)
                     main.removeCallbacks(quickAnswerDeadline)
-                    if (!dataOnly) {
+                    if (!dataOnly && !boot) {
                         val advertised = body.optJSONArray("authorizedPermissions")?.let { values ->
                             val count = values.length()
                             if (count > 4) emptyList() else List(count) { values.opt(it) }
@@ -1959,7 +2027,7 @@ internal class RemoteSession(
                 processingAnswer = false
                 offerInFlight = false
                 if (separateAudio) onSeparateAudio(audioSeparated)
-                files?.allow(permittedFiles && routeAllowed())
+                files?.allow(permittedFiles && routeAllowed() && !windowsLocked)
                 if (currentlyConnected && routeAllowed()) finishRecovery()
                 signalSessionReady()
                 pendingCandidates.forEach(::addRemoteCandidate)
@@ -2201,7 +2269,7 @@ internal class RemoteSession(
         } else {
             cachedFrame?.release()
         }
-        files?.allow(permittedFiles && verified)
+        files?.allow(permittedFiles && verified && !windowsLocked)
         tcpMapping?.refresh()
         if (!verified) {
             publishCursorPosition()

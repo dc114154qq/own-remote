@@ -32,8 +32,10 @@ const serviceOutput = path.join(buildDir, 'uu-remote-service.exe');
 const serviceResult = spawnSync(compiler, [
   '/nologo', '/optimize+', '/platform:x64', '/target:exe',
   '/r:System.ServiceProcess.dll',
+  '/r:System.Security.dll',
   '/out:' + serviceOutput,
-  path.join(__dirname, 'app', 'RemoteServiceHost.cs')
+  path.join(__dirname, 'app', 'RemoteServiceHost.cs'),
+  path.join(__dirname, 'app', 'WindowsSignIn.cs')
 ], { stdio: 'inherit' });
 if (serviceResult.error) throw serviceResult.error;
 process.exitCode = serviceResult.status ?? 1;

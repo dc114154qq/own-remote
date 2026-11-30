@@ -19,7 +19,23 @@ sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal invite -owner my-devices -t
 - **直连失败后允许服务器中继**默认关闭。Windows 在「设置 → 网络」，Android 在「服务器与本机登记」。控制端和被控 Windows 都开启，且信令服务配置了 TURN，桌面会话才会在直连失败后申请中继。独立文件传输、独立端口映射和 Android 屏幕共享使用 UDP 直连。
 - **画质和输入**可在会话内调整。Windows 与 Android 均可使用画质预设，Android 支持自定义分辨率、帧率和码率。Android 在悬浮工具栏点「键盘」可使用系统输入法，也可发送电脑按键和组合键。
 - **会话权限**在被控端确认。观看、操控、剪贴板和文件传输按授权开放。连接诊断显示实际链路及延迟，便于区分局域网直连、公网直连和中继。
+- **锁屏时允许已配对设备连接**适用于已登录 Windows 且 Own Remote 正在运行的电脑。控制端连接后显示锁屏等待画面，Windows 解锁后在同一个远控会话中恢复桌面、声音和操控。可在 Windows 常规设置中关闭。
 - **删除设备**会从当前客户端的列表移除设备并清除配对授权。Android 在设备「更多」里删除，Windows 可从设备详情或列表删除。服务器登记继续有效。从「已删除设备」恢复显示后，需要重新配对。丢失设备时可在服务器上[撤销登记](deploy/README.md#设备登记与撤销)。
+
+## 开机被控与一键解锁
+
+在被控 Windows 上，先登录日常使用的 Windows 账户，完成设备登记和长期操控配对。升级信令服务和控制端，再用管理员 PowerShell 安装 Windows 服务：
+
+```powershell
+.\install-service.ps1 -Action install -EnableBootHosting
+```
+
+已有旧版服务的电脑先用 `-Action uninstall` 移除旧服务。如果 PowerShell 使用另一管理员账户运行，用 `-OwnerSid` 指定被控 Windows 账户的 SID。安装后用被控账户打开一次 Own Remote，使客户端向开机服务同步设备身份和当前配对授权，并确认常规设置中已启用开机启动、恢复被控和锁屏连接。
+
+- 开机未登录期间，已配对设备可通过 UDP 直连看到等待画面。控制端用「一键解锁」提交 Windows 账户密码，Windows 登录后客户端自动重连到桌面。
+- Windows 已登录后锁屏时，解锁后会在原会话里恢复桌面。只需要这个功能时，安装服务可改用 `-EnableWindowsSignIn`。
+- 使用安装时指定账户的 Windows 密码。选择「在此设备上记住密码」后，控制端用本机 DPAPI 或 Android Keystore 加密保存。删除设备配对也会删除记住的密码。
+- 开机阶段使用系统网络和 UDP 直连。文件、剪贴板和桌面操控在进入 Windows 桌面后开放。
 
 ## 更新客户端
 
@@ -33,7 +49,7 @@ Windows 窗口右上角和 Android「我的设备」旁有「检查更新」。�
 
 ## 从源码构建
 
-- **Windows**需要 Windows x64、Node.js 22 LTS 或更新版本、.NET Framework 4.x 编译器。在 `windows` 执行 `npm ci`、`npm run check`、`npm start`。打包另需 Visual Studio 2022 的 C++ 桌面开发工具、Windows SDK 和 CMake。执行 `npm run package:portable` 生成 `windows/out` 下的 ZIP。
+- **Windows**需要 Windows x64、Node.js 22 LTS 或更新版本、.NET Framework 4.x 编译器。在 `windows` 执行 `npm ci`、`npm run check`、`npm start`。打包另需 Visual Studio 2022 的 C++ 桌面开发工具、Windows SDK、CMake 和 Go。执行 `npm run package:portable` 生成 `windows/out` 下的 ZIP。
 - **Android**需要 JDK 17、Android SDK Platform 36 和 Build Tools 35.0.0。设置 `JAVA_HOME`、`ANDROID_HOME` 后，在 `android` 执行 `./gradlew :app:testDebugUnitTest :app:assembleRelease`，Windows 用 `.\gradlew.bat`。Windows 上可运行 `.\Sign-PersonalApk.ps1` 生成用自己密钥签名的 APK。Android 升级要求包名和签名一致。
 - **信令**需要 Go 1.26 或更新版本。在 `signal` 执行 `go test ./...`。构建 Linux amd64 版本可执行 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o uu-signal ./cmd/uu-signal`。
 

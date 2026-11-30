@@ -70,13 +70,21 @@ run('cmake.exe', ['--build', nativeBuild, '--config', 'Release']);
 fs.copyFileSync(nativeCapture, path.join(resources, 'uu-native-capture.exe'));
 if (fs.existsSync(path.join(build, 'uu-remote-service.exe'))) {
   fs.copyFileSync(path.join(build, 'uu-remote-service.exe'), path.join(resources, 'uu-remote-service.exe'));
+  const credentialBuild = path.join(build, 'credential-provider');
+  run('cmake.exe', ['-S', path.join(__dirname, 'credential-provider'), '-B', credentialBuild,
+    '-G', 'Visual Studio 17 2022', '-A', 'x64']);
+  run('cmake.exe', ['--build', credentialBuild, '--config', 'Release']);
+  fs.copyFileSync(path.join(credentialBuild, 'Release', 'OwnRemoteCredential.dll'), path.join(resources, 'OwnRemoteCredential.dll'));
+  const bootHost = path.join(build, 'uu-remote-boot.exe');
+  run('go.exe', ['-C', path.join(__dirname, 'boot-host'), 'build', '-trimpath', '-buildvcs=false', '-o', bootHost, '.']);
+  fs.copyFileSync(bootHost, path.join(resources, 'uu-remote-boot.exe'));
 }
 if (fs.existsSync(path.join(__dirname, 'install-service.ps1'))) {
   fs.copyFileSync(path.join(__dirname, 'install-service.ps1'), path.join(root, 'install-service.ps1'));
 }
 for (const csFile of [
   'RemoteInput.cs', 'RemoteAppLaunch.cs', 'RemoteDisplayModes.cs', 'RemoteOutputMute.cs',
-  'RemoteVirtualDisplay.cs', 'RemoteGamepad.cs', 'RemoteDiskMount.cs', 'RemoteServiceHost.cs',
+  'RemoteVirtualDisplay.cs', 'RemoteGamepad.cs', 'RemoteDiskMount.cs', 'RemoteServiceHost.cs', 'WindowsSignIn.cs',
   'RemoteCli.cs', 'RemoteCliBridge.cs'
 ]) {
   const full = path.join(packageDirectory, 'app', csFile);

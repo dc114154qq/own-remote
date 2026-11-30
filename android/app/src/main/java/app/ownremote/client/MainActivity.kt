@@ -171,6 +171,7 @@ open class MainActivity : Activity() {
     private lateinit var drawerTouchpadToggleBtn: Button
     private lateinit var drawerRightDragToggleBtn: Button
     private lateinit var drawerHostMuteBtn: Button
+    private var drawerWindowsSignIn: View? = null
     private lateinit var drawerMouseLockBtn: Button
     private lateinit var quickTypeBar: LinearLayout
     private lateinit var quickTypeInput: EditText
@@ -340,7 +341,7 @@ open class MainActivity : Activity() {
     private data class ReconnectRequest(
         val origin: String,
         val peer: String,
-        val oldSession: String,
+        val oldSession: String?,
         val permissions: SessionPermissions,
         val viewOnly: Boolean,
         val fileOnly: Boolean,
@@ -1942,12 +1943,18 @@ open class MainActivity : Activity() {
         secCard.addView(drawerDivider(), LinearLayout.LayoutParams(-1, dp(1)).apply { leftMargin = dp(14); rightMargin = dp(14) })
         secCard.addView(drawerNavRow("发送 Ctrl+Alt+Del") {
             val active = attempt
-            if (active != null && active.canInput() && active.sendPowerAction("cad")) {
+            if (active != null && active.sendPowerAction("cad")) {
                 showBanner("已发送 Ctrl+Alt+Del")
             } else {
                 showBanner("当前无法发送安全注意序列")
             }
         })
+        drawerWindowsSignIn = drawerNavRow("一键解锁") {
+            requestWindowsSignIn()
+        }.also {
+            it.visibility = if (attempt?.canSignInToWindows() == true) View.VISIBLE else View.GONE
+            secCard.addView(it)
+        }
         secCard.addView(drawerDivider(), LinearLayout.LayoutParams(-1, dp(1)).apply { leftMargin = dp(14); rightMargin = dp(14) })
         val hostMuteRow = row().apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -3170,6 +3177,21 @@ open class MainActivity : Activity() {
                     if (revoked) {
                         forgetPeer(endedSession.origin, endedSession.peer, false)
                         endPeerSessions(endedSession.origin, endedSession.peer, "信令服务器已撤销远端设备", notify = false)
+                    } else if (event.opt("reason") == "windows-desktop-ready" && endedSession === attempt &&
+                        endedSession.windowsBoot && foreground && miniWindow.entry == null) {
+                        val grant = if (endedSession.viewingConnection) SessionPermissions.viewOnly
+                            else identity.quickPermissions(endedSession.origin, endedSession.peer)
+                        if (grant != null) {
+                            reconnectRequest = ReconnectRequest(endedSession.origin, endedSession.peer, null, grant,
+                                endedSession.viewOnlyOverride, false, endedSession.viewingConnection,
+                                AudioMode.fromFlags(endedSession.lowLatency, endedSession.separateAudio),
+                                SystemClock.elapsedRealtime() + 30_000L)
+                            main.removeCallbacks(reconnectTimeout)
+                            main.postDelayed(reconnectTimeout, 30_000L)
+                        }
+                        endedSession.close(notifyPeer = false, reason = "Windows 已登录，正在连接桌面")
+                        updatePendingConnectionButton()
+                        requestDevicePresence()
                     } else {
                         endedSession.close(notifyPeer = false, reason = if (endedSession.fileOnly)
                             "独立文件会话已结束" else "远端会话已结束")
@@ -4180,8 +4202,11 @@ open class MainActivity : Activity() {
                 },
                 onSecureDesktopState = { locked ->
                     if (session === attempt) {
+                        val signIn = session?.canSignInToWindows() == true
+                        drawerWindowsSignIn?.visibility = if (signIn) View.VISIBLE else View.GONE
                         showBanner(
-                            if (locked) "被控电脑已进入锁屏/安全桌面（可在「电源」菜单发送 Ctrl+Alt+Del）"
+                            if (signIn) "Windows 已锁定，可在「安全」中一键解锁"
+                            else if (locked) "Windows 已锁定，等待解锁后恢复桌面"
                             else "被控电脑已解除锁屏，恢复桌面控制"
                         )
                     }
@@ -4492,6 +4517,11 @@ open class MainActivity : Activity() {
     }
 
     private fun powerResultReceived(action: String, ok: Boolean) {
+        if (action == "windows-sign-in" || action == "windows-sign-in-timeout") {
+            drawerWindowsSignIn?.visibility = if (attempt?.canSignInToWindows() == true) View.VISIBLE else View.GONE
+            showBanner(if (action.endsWith("timeout")) "Windows 未解锁，请重新输入账户密码" else "Windows 登录服务暂时无法处理请求")
+            return
+        }
         val label = when (action) {
             "lock" -> "锁屏"
             "cad" -> "Ctrl+Alt+Del"
@@ -4500,6 +4530,43 @@ open class MainActivity : Activity() {
             else -> "电源操作"
         }
         showBanner(if (ok) "远端已执行$label" else "远端拒绝执行$label")
+    }
+
+    private fun requestWindowsSignIn() {
+        val active = attempt ?: return
+        val peer = activePeerId ?: return
+        val origin = activeOrigin
+        if (!active.canSignInToWindows()) return
+        fun send(password: String): Boolean {
+            if (attempt !== active || !active.sendWindowsSignIn(password)) return false
+            drawerWindowsSignIn?.visibility = View.GONE
+            showBanner("正在等待 Windows 验证账户密码…")
+            return true
+        }
+        val saved = identity.windowsPassword(origin, peer)
+        if (saved != null) {
+            send(saved)
+            return
+        }
+        val password = field("Windows 账户密码", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val remember = CheckBox(this).apply { text = "在此设备上记住密码" }
+        val content = column(dp(16)).apply { addView(password); addView(remember) }
+        val dialog = AlertDialog.Builder(this).setTitle("解锁远端 Windows").setView(content)
+            .setNegativeButton("取消", null).setPositiveButton("解锁", null).create()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.setOnDismissListener { password.text?.clear() }
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val value = password.text.toString()
+            if (!validWindowsPassword(value)) {
+                password.error = "请输入有效的 Windows 账户密码"
+                return@setOnClickListener
+            }
+            if (send(value) && remember.isChecked && !identity.saveWindowsPassword(origin, peer, value)) {
+                showBanner("解锁请求已发送，密码未保存")
+            }
+            dialog.dismiss()
+        }
     }
 
     private fun remoteAppResultReceived(result: RemoteAppOutcome) {
@@ -4511,6 +4578,7 @@ open class MainActivity : Activity() {
     }
 
     private fun quickLatencyUpdated(text: String) {
+        drawerWindowsSignIn?.visibility = if (attempt?.canSignInToWindows() == true) View.VISIBLE else View.GONE
         if (::floatingBall.isInitialized) {
             floatingBall.text = "≡\n$text"
             if (Build.VERSION.SDK_INT >= 30) floatingBall.stateDescription = if (text.endsWith("ms")) "链路往返 $text" else null

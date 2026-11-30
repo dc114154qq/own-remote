@@ -1,0 +1,4 @@
+LIBRARY OwnRemoteCredential
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE

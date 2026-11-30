@@ -303,7 +303,8 @@ async function sendHostScreenModes(call) {
 
 function watchHostVideoTrack(call, track) {
   track.addEventListener('ended', () => {
-    if (current === call && call.videoSender?.track === track && !call.changingScreenMode && !call.changingVirtualTopology) {
+    if (current === call && call.videoSender?.track === track && !call.hostSecureDesktop &&
+        !call.changingScreenMode && !call.changingVirtualTopology) {
       void api.close(call.id).catch(() => {});
     }
   });
@@ -311,6 +312,10 @@ function watchHostVideoTrack(call, track) {
 
 function syncHostCursor(call) {
   if (!call.hostCursor) return;
+  if (call.hostSecureDesktop || call.lockedMedia) {
+    call.hostCursor.stop();
+    return;
+  }
   const enabled = current === call && call.cursorNegotiated && call.nativeCapture?.track === call.videoSender?.track &&
     call.videoSender?.track?.readyState === 'live' && !call.nativeCapture.failed && !call.switchingDisplay &&
     !call.promotingNativeCapture && !call.changingVirtualTopology && !call.inputRestartPending && routeAllowed(call) &&
@@ -337,7 +342,7 @@ function closeHostNativeCapture(call) {
 async function restoreHostVideo(call) {
   const capture = call.nativeCapture;
   if (current !== call || !capture || capture.track !== call.videoSender?.track ||
-      call.switchingDisplay || call.promotingNativeCapture) return false;
+      call.hostSecureDesktop || call.switchingDisplay || call.promotingNativeCapture) return false;
   if (call.changingVirtualTopology) return false;
   call.switchingDisplay = true;
   call.hostCursor?.stop();
@@ -427,13 +432,15 @@ async function openHostNativeCapture(call, display) {
 }
 
 async function selectNativeHostTrack(call, fallback, mode, startup = false) {
-  if (current !== call || !call.cursorNegotiated || call.hostCursorChannel?.readyState !== 'open' ||
+  if (current !== call || call.hostSecureDesktop || !call.cursorNegotiated || call.hostCursorChannel?.readyState !== 'open' ||
       !routeAllowed(call) || call.videoSender?.track !== fallback) return;
   const generation = call.restartCount;
+  const desktopRevision = call.desktopRevision;
   const display = call.displayId;
   const capture = await openHostNativeCapture(call, display);
   if (!capture) return;
-  const usable = () => current === call && generation === call.restartCount && routeAllowed(call) &&
+  const currentDesktop = () => current === call && !call.hostSecureDesktop && desktopRevision === call.desktopRevision;
+  const usable = () => currentDesktop() && generation === call.restartCount && routeAllowed(call) &&
     call.displayId === display && call.nativeCapture === capture && !capture.failed && capture.track.readyState === 'live' &&
     call.hostCursorChannel?.readyState === 'open';
   let installed = false;
@@ -448,7 +455,7 @@ async function selectNativeHostTrack(call, fallback, mode, startup = false) {
     capture.track.contentHint = 'motion';
     try { await call.videoSender.replaceTrack(capture.track); } catch { return; }
     if (!usable()) {
-      if (current === call) await call.videoSender.replaceTrack(fallback);
+      if (currentDesktop()) await call.videoSender.replaceTrack(fallback);
       return;
     }
     call.local?.removeTrack(fallback);
@@ -738,7 +745,8 @@ async function setHostPrivacy(call, enabled, remotely = false) {
 async function switchHostDisplay(call, targetId) {
   const result = (ok) => sendData(call, { type: 'display-switch-result', display: targetId, ok });
   if (current !== call || call.role !== 'host' || !call.permissions.includes('view')) return;
-  if (call.switchingDisplay || call.promotingNativeCapture || call.previewChanging || call.privacyChanging || !targetId) {
+  if (call.hostSecureDesktop || call.lockedMedia || call.switchingDisplay || call.promotingNativeCapture ||
+      call.previewChanging || call.privacyChanging || !targetId) {
     result(false);
     return;
   }
@@ -752,31 +760,33 @@ async function switchHostDisplay(call, targetId) {
   revokeHostPreviewInput(call);
   stopHostAnnotation(call, true);
   const previous = call.videoSender?.track;
+  const desktopRevision = call.desktopRevision;
+  const currentDesktop = () => current === call && !call.hostSecureDesktop && desktopRevision === call.desktopRevision;
   let replacement;
   let committed = false;
   try {
     if (!previous || call.qualityApplying) throw Error('请稍后重试。');
     if (call.permissions.includes('input')) await api.input(call.id, { type: 'release' });
-    if (current !== call) return;
+    if (!currentDesktop()) return;
     const stream = await acquireCapture(call, false, targetId);
     replacement = stream.getVideoTracks()[0];
     for (const track of stream.getTracks()) if (track !== replacement) track.stop();
-    if (current !== call) {
+    if (!currentDesktop()) {
       return;
     }
     if (!replacement || replacement.readyState !== 'live') throw Error('新显示器未提供画面。');
     await waitForCaptureFrame(call, replacement);
-    if (current !== call) return;
+    if (!currentDesktop()) return;
     replacement.contentHint = 'motion';
     await call.videoSender.replaceTrack(replacement);
-    if (current !== call) return;
+    if (!currentDesktop()) return;
     const conflictingPreview = (call.previewSlots || []).find((slot) => slot.displayId === targetId);
     if (conflictingPreview) {
       await stopHostPreview(call, conflictingPreview);
       sendPreviewState(call, conflictingPreview, 0, true);
     }
     const info = await api.switchDisplay(call.id, targetId);
-    if (current !== call) return;
+    if (!currentDesktop()) return;
     committed = true;
     call.local?.addTrack(replacement);
     call.local?.removeTrack(previous);
@@ -791,7 +801,7 @@ async function switchHostDisplay(call, targetId) {
     if (call.cursorNegotiated) call.startupNativeTrack = replacement;
     await setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
   } catch (error) {
-    if (current !== call) return;
+    if (!currentDesktop()) return;
     if (!committed && replacement && call.videoSender?.track === replacement) {
       try {
         if (previous?.readyState !== 'live') throw Error('原显示器已断开。');
@@ -1183,8 +1193,9 @@ function routeAllowed(call) {
   return call.directPathVerified === true;
 }
 
-function canControl(call) {
-  return call.permissions.includes('input') && !call.viewOnlyOverride;
+function canControl(call, allowSecureAttention = false) {
+  return call.permissions.includes('input') && !call.viewOnlyOverride &&
+    (allowSecureAttention || (!call.remoteSecureDesktop && !call.hostSecureDesktop && !call.lockedMedia));
 }
 
 const outputMuteRequestId = /^[0-9a-f]{32}$/;
@@ -1299,7 +1310,7 @@ function clearOutputMuteRoute(call) {
 }
 
 function canUseClipboard(call) {
-  return current === call && !call.viewOnlyOverride && call.permissions.includes('clipboard') &&
+  return current === call && !call.viewOnlyOverride && !call.remoteSecureDesktop && !call.hostSecureDesktop && call.permissions.includes('clipboard') &&
     routeAllowed(call) && call.channel?.readyState === 'open';
 }
 
@@ -1341,10 +1352,47 @@ function setRemoteFolderAvailability(call, available) {
 }
 
 function powerRouteReady(call) {
-  return call && current === call && !call.fileOnly && canControl(call) && call.establishedReported &&
+  return call && current === call && !call.fileOnly && canControl(call, true) && call.establishedReported &&
     routeAllowed(call) && call.verifiedRouteGeneration === call.restartCount && isMotionControl(call.channel) &&
     call.rtc.connectionState === 'connected' && !call.restartInProgress && !call.inputRestartPending &&
     !call.switchingDisplay && !call.displaySwitch && !call.screenModePending && !call.mini && !call.miniTransition;
+}
+
+function windowsSignInReady(call) {
+  return call?.role === 'controller' && call.remoteSecureDesktop && call.remoteWindowsSignIn &&
+    !call.windowsSignInPending && powerRouteReady(call);
+}
+
+async function announceSecureDesktop(call) {
+  const locked = Boolean(call.hostSecureDesktop || call.lockedMedia);
+  const revision = call.desktopRevision;
+  const canSignIn = call.hostSecureDesktop && call.permissions.includes('input') &&
+    await api.windowsSignIn(call.id).catch(() => false);
+  if (current === call && call.desktopRevision === revision) {
+    sendData(call, { type: 'secure-desktop-state', locked, canSignIn: canSignIn === true || undefined });
+  }
+}
+
+function sendWindowsSignIn(call, password) {
+  if (!windowsSignInReady(call) || typeof password !== 'string' || !password.length || password.length > 128 ||
+      password.includes('\0') || !sendData(call, { type: 'windows-sign-in', password })) return false;
+  call.windowsSignInPending = setTimeout(() => {
+    call.windowsSignInPending = undefined;
+    if (current === call && call.remoteSecureDesktop) {
+      void api.windowsPassword(call.id, null).catch(() => {});
+      showPowerStatus('Windows 未解锁，请重新输入账户密码。');
+      refreshViewingMode(call);
+    }
+  }, 15_000);
+  showPowerStatus('正在等待 Windows 验证账户密码…');
+  refreshViewingMode(call);
+  return true;
+}
+
+function closeWindowsSignInDialog() {
+  $('windows-sign-in-password').value = '';
+  $('windows-sign-in-remember').checked = false;
+  $('windows-sign-in-dialog').close();
 }
 
 function showPowerStatus(message) {
@@ -1373,6 +1421,9 @@ function openPowerDialog() {
   if (!powerRouteReady(call) || call.role !== 'controller' || call.pendingPower || powerDialog) return;
   releaseInput();
   powerDialog = { call, generation: call.restartCount };
+  for (const action of ['lock', 'taskmgr', 'desktop', 'windows', 'restart', 'shutdown']) {
+    $('remote-power-' + action).hidden = call.remoteSecureDesktop === true;
+  }
   $('remote-power-choices').hidden = false;
   $('remote-power-question').hidden = true;
   $('remote-power-confirm').hidden = true;
@@ -1381,11 +1432,12 @@ function openPowerDialog() {
 
 function selectPowerAction(action) {
   if (!powerDialog || !powerRouteReady(powerDialog.call)) return closePowerDialog();
+  if (powerDialog.call.remoteSecureDesktop && action !== 'cad') return closePowerDialog();
   powerDialog.action = action;
   $('remote-power-choices').hidden = true;
   $('remote-power-question').hidden = false;
   $('remote-power-question').textContent = action === 'lock' ? '立即锁定被控电脑？' :
-    action === 'cad' ? '向被控电脑发送 Ctrl+Alt+Del 安全注意序列？（需安装无人值守服务）' :
+    action === 'cad' ? '向被控电脑发送 Ctrl+Alt+Del 安全注意序列？（需安装辅助服务）' :
     `被控电脑将在 5 秒后${powerActions.get(action)}。确认继续？`;
   $('remote-power-confirm').hidden = false;
   $('remote-power-cancel').focus();
@@ -1397,6 +1449,7 @@ function confirmPowerAction() {
   closePowerDialog();
   const { call, action, generation } = state;
   if (!powerRouteReady(call) || call.restartCount !== generation || call.pendingPower) return;
+  if (call.remoteSecureDesktop && action !== 'cad') return;
   const request = call.powerRequestVersion === 1
     ? Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
     : undefined;
@@ -1532,9 +1585,10 @@ function refreshViewingMode(call) {
   $('toggle-view-only').hidden = !(controller && call.permissions.includes('input'));
   $('toggle-view-only').disabled = Boolean(call?.screenModePending);
   $('toggle-view-only').textContent = call?.viewOnlyOverride ? '恢复操控' : '切换仅观看';
-  const powerReady = canOperate && powerRouteReady(call);
+  const powerReady = controller && powerRouteReady(call);
   $('remote-power').hidden = !powerReady;
   $('remote-power').disabled = Boolean(call?.pendingPower);
+  $('windows-sign-in').hidden = !windowsSignInReady(call);
   if (!powerReady && powerDialog && powerDialog.call === call) closePowerDialog();
   $('session-key-map').hidden = !canOperate;
   $('toggle-privacy').hidden = !(ready && (canOperate || call.role === 'host'));
@@ -2606,8 +2660,17 @@ function queueTrackpadInput(call, operation, receiveDuringRecovery = false) {
     if (current !== call || call.inputFailed) return;
     const allowed = call.inputGeneration === generation && inputRouteReady(call);
     if (allowed || receiveDuringRecovery) await operation(allowed);
-  }).catch(() => failTrackpadInput(call));
+  }).catch(() => failHostInput(call));
   return call.inputQueue;
+}
+
+function submitHostInput(call, event) {
+  const generation = call.inputGeneration;
+  // The main process writes commands synchronously to the same native input pipe.
+  // Keep admitting ordered events while the IPC response travels back.
+  void api.input(call.id, event).catch(() => {
+    if (call.inputGeneration === generation) failHostInput(call);
+  });
 }
 
 function queueHostHover(call, channel, packet) {
@@ -2621,20 +2684,20 @@ function queueHostHover(call, channel, packet) {
     return;
   }
   const next = { channel, packet };
-  void queueTrackpadInput(call, async (allowed) => {
+  void queueTrackpadInput(call, (allowed) => {
     if (call.pendingHostHover === next) call.pendingHostHover = undefined;
     if (!allowed || call.trackpadNeedsRelease || channel.readyState !== 'open') return;
     const event = call.motionInput.move(next.packet);
-    if (event) await api.input(call.id, event);
+    if (event) submitHostInput(call, event);
   }, true);
   // A following ordered input or trackpad packet seals this slot before creating a new one.
   call.pendingHostHover = next;
 }
 
-function failTrackpadInput(call) {
+function failHostInput(call) {
   if (call !== current || call.inputFailed) return;
   call.inputFailed = true;
-  call.closeMessage = '触控板输入无法按顺序提交，已断开控制。';
+  call.closeMessage = '无法按顺序提交远程输入，已断开控制。';
   void api.close(call.id).catch(() => {});
 }
 
@@ -2651,13 +2714,13 @@ async function receiveTrackpad(call, event, commit) {
   if (call.trackpadNeedsRelease) return;
   const range = call.motionInput.trackpadRange(event, commit);
   if (!range) {
-    if (commit) failTrackpadInput(call);
+    if (commit) failHostInput(call);
     return;
   }
   const generation = call.inputGeneration;
   if (range.moves.length && (!acceptInputRate(call, range.moves.length) ||
       !await api.inputTrackpad(call.id, call.displayId, range.moves))) {
-    if (call.inputGeneration === generation) failTrackpadInput(call);
+    if (call.inputGeneration === generation) failHostInput(call);
     return;
   }
   if (call.inputGeneration !== generation || !inputRouteReady(call) || !call.motionInput.admitTrackpad(range)) return;
@@ -2696,13 +2759,13 @@ function receiveReliableInput(call, event, dataLength, channel) {
           break;
         }
         if (dataLength > 80 || !call.motionInput.beginTrackpad(event.epoch)) {
-          failTrackpadInput(call);
+          failHostInput(call);
           break;
         }
         sendData(call, { type: 'trackpad-ready', epoch: event.epoch, seq: 0 });
         break;
       case 'trackpad-commit':
-        if (dataLength > 420) failTrackpadInput(call);
+        if (dataLength > 420) failHostInput(call);
         else await receiveTrackpad(call, event, true);
         break;
       default:
@@ -2710,7 +2773,7 @@ function receiveReliableInput(call, event, dataLength, channel) {
         if (call.trackpadNeedsRelease && isMotionBarrier(event.type) &&
             !(['button', 'relbutton'].includes(event.type) && event.down === false)) break;
         call.motionInput.reliable(event);
-        await api.input(call.id, event);
+        submitHostInput(call, event);
     }
   }, true);
 }
@@ -3094,6 +3157,7 @@ function adoptChannel(call, channel) {
     refreshControllerQuality(call);
     refreshScreenModes(call);
     if (call.role === 'host') {
+      void announceSecureDesktop(call);
       sendHostDisplays(call);
       syncHostCursor(call);
       if (!call.previewChanging) {
@@ -3381,10 +3445,35 @@ function adoptChannel(call, channel) {
       refreshPreview(call);
     } else if (event.type === 'secure-desktop-state' && call.role === 'controller') {
       if (data.length <= 96 && typeof event.locked === 'boolean') {
+        const canSignIn = event.locked && event.canSignIn === true;
+        if (Boolean(call.remoteSecureDesktop) === event.locked && Boolean(call.remoteWindowsSignIn) === canSignIn) return;
+        if (event.locked) releaseInput();
         call.remoteSecureDesktop = event.locked;
+        call.remoteWindowsSignIn = canSignIn;
+        if (!event.locked) {
+          clearTimeout(call.windowsSignInPending);
+          call.windowsSignInPending = undefined;
+          closeWindowsSignInDialog();
+          showPowerStatus('');
+        }
+        if (powerDialog?.call === call) closePowerDialog();
+        refreshViewingMode(call);
         notice(event.locked
-          ? '被控电脑已进入锁屏/安全桌面（可点击「远端电源」或快捷键发送 Ctrl+Alt+Del）。'
+          ? (canSignIn ? 'Windows 已锁定，点击「一键解锁」。' : 'Windows 已锁定，等待解锁后恢复桌面。')
           : '被控电脑已解除锁屏，恢复桌面显示。');
+      }
+    } else if (event.type === 'windows-sign-in' && call.role === 'host') {
+      if (data.length <= 864 && call.hostSecureDesktop && powerRouteReady(call) && typeof event.password === 'string') {
+        const accepted = await api.windowsSignIn(call.id, event.password).catch(() => false);
+        event.password = '';
+        sendData(call, { type: 'windows-sign-in-result', accepted: accepted === true });
+      }
+    } else if (event.type === 'windows-sign-in-result' && call.role === 'controller') {
+      if (data.length <= 80 && call.windowsSignInPending && event.accepted === false) {
+        clearTimeout(call.windowsSignInPending);
+        call.windowsSignInPending = undefined;
+        showPowerStatus('Windows 登录服务暂时无法处理请求。');
+        refreshViewingMode(call);
       }
     } else if (event.type === 'host-info' && call.role === 'controller') {
       if (Array.isArray(event.macs) && event.macs.length && call.peer) {
@@ -3751,6 +3840,7 @@ async function showPath(call) {
     syncGamepadSession(call);
     if (call.role === 'controller' && !call.dataOnly) {
       $('remote-power').hidden = !powerRouteReady(call);
+      $('windows-sign-in').hidden = !windowsSignInReady(call);
       if (powerDialog?.call === call && !powerRouteReady(call)) closePowerDialog();
     }
     if (call.role === 'host') void refreshHostPreviewInput(call);
@@ -3982,6 +4072,9 @@ function disposeCall(call) {
   stopHostAnnotation(call);
   revokeHostPreviewInput(call, false);
   if (current === call && call.role === 'controller') {
+    clearTimeout(call.windowsSignInPending);
+    closeWindowsSignInDialog();
+    $('windows-sign-in').hidden = true;
     if (powerDialog?.call === call) closePowerDialog();
     clearPendingPower(call);
     clearPreviewControllerBinding(call);
@@ -4008,6 +4101,7 @@ function disposeCall(call) {
   clearTimeout(call.fastPathTimer);
   clearInterval(call.statsTimer);
   call.files?.close();
+  call.lockedMedia?.close();
   for (const track of call.local?.getTracks() || []) track.stop();
   for (const slot of call.previewSlots || []) slot.transceiver?.sender?.track?.stop();
 }
@@ -4471,11 +4565,138 @@ async function startControllerCall(id, peer, requested, directOnly, diagnosticId
   }
 }
 
+function createLockedMedia(withAudio) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1280;
+  canvas.height = 720;
+  const graphics = canvas.getContext('2d');
+  const draw = () => {
+    graphics.fillStyle = '#111827';
+    graphics.fillRect(0, 0, canvas.width, canvas.height);
+    graphics.fillStyle = '#fff';
+    graphics.textAlign = 'center';
+    graphics.font = '32px sans-serif';
+    graphics.fillText('Windows 已锁定', canvas.width / 2, 345);
+    graphics.font = '23px sans-serif';
+    graphics.fillText('解锁后自动恢复远程桌面', canvas.width / 2, 392);
+  };
+  draw();
+  const stream = canvas.captureStream(2);
+  let audio;
+  if (withAudio) {
+    try {
+      audio = new AudioContext();
+      const silence = audio.createMediaStreamDestination();
+      const source = audio.createConstantSource();
+      source.offset.value = 0;
+      source.connect(silence);
+      source.start();
+      stream.addTrack(silence.stream.getAudioTracks()[0]);
+    } catch (error) {
+      for (const track of stream.getTracks()) track.stop();
+      if (audio) void audio.close().catch(() => {});
+      throw error;
+    }
+  }
+  const timer = setInterval(draw, 500);
+  return { stream, close() {
+    clearInterval(timer);
+    for (const track of stream.getTracks()) track.stop();
+    if (audio) void audio.close().catch(() => {});
+  } };
+}
+
+function watchHostAudioTrack(call, track) {
+  call.hostAudioTrack = track;
+  for (const event of ['ended', 'mute', 'unmute']) {
+    track?.addEventListener(event, () => void refreshHostOutputMute(call));
+  }
+}
+
+async function resumeLockedCapture(call) {
+  const lockedMedia = call.lockedMedia;
+  if (current !== call || !lockedMedia || call.hostSecureDesktop || !call.descriptionApplied ||
+      call.installingLockedMedia || call.resumingLockedCapture) return;
+  call.resumingLockedCapture = true;
+  const revision = call.desktopRevision;
+  const available = () => current === call && !call.hostSecureDesktop && call.desktopRevision === revision;
+  let replacement;
+  try {
+    replacement = await acquireCapture(call, Boolean(call.audioSender));
+    if (!available()) return;
+    const videoTrack = replacement.getVideoTracks()[0];
+    if (!videoTrack || videoTrack.readyState !== 'live') throw Error('Windows 未提供桌面画面。');
+    const audioTrack = replacement.getAudioTracks()[0];
+    videoTrack.contentHint = 'motion';
+    for (const track of replacement.getTracks()) track.enabled = false;
+    await call.videoSender.replaceTrack(videoTrack);
+    if (call.audioSender) await call.audioSender.replaceTrack(audioTrack ?? null);
+    if (!available()) {
+      if (current === call) {
+        await call.videoSender.replaceTrack(lockedMedia.stream.getVideoTracks()[0]);
+        if (call.audioSender) await call.audioSender.replaceTrack(lockedMedia.stream.getAudioTracks()[0]);
+      }
+      return;
+    }
+    call.local = replacement;
+    replacement = undefined;
+    call.lockedMedia = undefined;
+    lockedMedia.close();
+    watchHostVideoTrack(call, videoTrack);
+    watchHostAudioTrack(call, audioTrack);
+    for (const track of call.local.getTracks()) track.enabled = true;
+    if (call.cursorNegotiated) call.startupNativeTrack = videoTrack;
+    sendData(call, { type: 'secure-desktop-state', locked: false });
+    sendHostDisplays(call);
+    syncHostCursor(call);
+    void setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
+  } catch (error) {
+    if (available()) {
+      notice('Windows 已解锁，桌面采集未能恢复。' + errorMessage(error));
+      await api.close(call.id).catch(() => {});
+    }
+  } finally {
+    for (const track of replacement?.getTracks() || []) track.stop();
+    call.resumingLockedCapture = false;
+    if (current === call && call.lockedMedia && !call.hostSecureDesktop && call.desktopRevision !== revision) {
+      void resumeLockedCapture(call);
+    }
+  }
+}
+
+async function showLockedMedia(call) {
+  const oldStream = call.local;
+  if (!oldStream || call.lockedMedia || !call.videoSender || current !== call) return;
+  for (const track of oldStream.getTracks()) track.enabled = false;
+  if (call.videoSender.track) call.videoSender.track.enabled = false;
+  if (call.audioSender?.track) call.audioSender.track.enabled = false;
+  call.installingLockedMedia = true;
+  try {
+    const media = createLockedMedia(Boolean(call.audioSender));
+    call.lockedMedia = media;
+    await call.videoSender.replaceTrack(media.stream.getVideoTracks()[0]);
+    if (call.audioSender) await call.audioSender.replaceTrack(media.stream.getAudioTracks()[0]);
+    if (current !== call) return;
+    call.local = media.stream;
+    call.startupNativeTrack = undefined;
+    watchHostAudioTrack(call, undefined);
+    for (const track of oldStream.getTracks()) track.stop();
+    await closeHostNativeCapture(call);
+  } catch (error) {
+    if (current === call) await api.close(call.id).catch(() => {});
+  } finally {
+    call.installingLockedMedia = false;
+    if (current === call && !call.hostSecureDesktop) void resumeLockedCapture(call);
+  }
+}
+
 async function startHost({ id, peer, sdp, display, permissions, directOnly, separateAudio, audioRequested, cursorOffer,
-  initialQuality, diagnosticId, relayFallback }) {
+  initialQuality, diagnosticId, relayFallback, secureDesktop }) {
   clearDeviceShortcut();
   const call = createCall(id, 'host', peer, permissions, directOnly, diagnosticId);
   call.relayFallback = relayFallback === true;
+  call.hostSecureDesktop = secureDesktop === true;
+  call.desktopRevision = 0;
   noteDescriptionCandidates(call, 'remote', sdp);
   call.displayId = display;
   try {
@@ -4491,16 +4712,14 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     const transceivers = call.rtc.getTransceivers();
     const wantsAudio = audioRequested === true;
     const [primary, ...extraVideos] = transceivers.filter(({ receiver }) => receiver.track.kind === 'video');
-    const stream = await acquireCapture(call, wantsAudio);
+    if (call.hostSecureDesktop) call.lockedMedia = createLockedMedia(wantsAudio);
+    const stream = call.lockedMedia?.stream ?? await acquireCapture(call, wantsAudio);
     if (current !== call) {
       for (const track of stream.getTracks()) track.stop();
       return;
     }
     call.local = stream;
-    call.hostAudioTrack = stream.getAudioTracks()[0];
-    for (const event of ['ended', 'mute', 'unmute']) {
-      call.hostAudioTrack?.addEventListener(event, () => void refreshHostOutputMute(call));
-    }
+    if (!call.lockedMedia) watchHostAudioTrack(call, stream.getAudioTracks()[0]);
     if (current !== call) return;
     for (const track of stream.getTracks()) {
       const mediaStream = separateAudio && track.kind === 'audio' ? new MediaStream([track]) : stream;
@@ -4511,7 +4730,7 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
         const transceiver = call.rtc.getTransceivers().find((item) => item.sender === sender);
         preferHardwareVideoCodecs(transceiver, 'send');
         watchHostVideoTrack(call, track);
-      }
+      } else if (track.kind === 'audio') call.audioSender = sender;
     }
     if (cursorOffer && typeof api.startNativeCapture === 'function') {
       // Negotiate the overlay with the initial stream, then promote the authorized video track after UDP verification.
@@ -4542,6 +4761,7 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     call.descriptionApplied = true;
     sendHostDisplays(call);
     syncHostCursor(call);
+    if (call.lockedMedia && !call.hostSecureDesktop) void resumeLockedCapture(call);
     if (!call.directPathVerified) armRecoveryDeadline(call, directTimeout);
   } catch (error) {
     if (current === call) {
@@ -4670,8 +4890,23 @@ const events = {
     sendData(call, { type: 'privacy-state', enabled: call.privacyActive, failed: failed || undefined });
   },
   'secure-desktop-state': ({ id, locked }) => {
-    if (!current || current.id !== id || current.role !== 'host' || typeof locked !== 'boolean') return;
-    sendData(current, { type: 'secure-desktop-state', locked });
+    const call = current;
+    if (!call || call.id !== id || call.role !== 'host' || typeof locked !== 'boolean') return;
+    if (call.hostSecureDesktop === locked) return;
+    call.hostSecureDesktop = locked;
+    call.desktopRevision++;
+    if (call.lockedMedia) {
+      if (locked) call.cancelCapture?.();
+      else void resumeLockedCapture(call);
+    } else if (locked) {
+      suspendHostMotion(call, true);
+      call.cancelCapture?.();
+      call.cancelCaptureFrame?.();
+      void stopHostPreview(call);
+      void showLockedMedia(call);
+    }
+    syncHostCursor(call);
+    void announceSecureDesktop(call);
   },
   'host-output-mute': ({ id, available, muted, reason }) => {
     const call = current;
@@ -5446,6 +5681,28 @@ $('session-lock-on-disconnect')?.addEventListener('change', run(async () => {
   await fetchProfile();
 }));
 $('remote-power').addEventListener('click', openPowerDialog);
+$('windows-sign-in').addEventListener('click', run(async () => {
+  const call = current;
+  if (!windowsSignInReady(call)) return;
+  const saved = await api.windowsPassword(call.id).catch(() => null);
+  if (!windowsSignInReady(call)) return;
+  if (saved) {
+    sendWindowsSignIn(call, saved);
+  } else if (!$('windows-sign-in-dialog').open) {
+    $('windows-sign-in-dialog').showModal();
+    $('windows-sign-in-password').focus();
+  }
+}));
+$('windows-sign-in-dialog').addEventListener('cancel', closeWindowsSignInDialog);
+$('windows-sign-in-cancel').addEventListener('click', closeWindowsSignInDialog);
+$('windows-sign-in-form').addEventListener('submit', run(async (event) => {
+  event.preventDefault();
+  const call = current;
+  const password = $('windows-sign-in-password').value;
+  const remember = $('windows-sign-in-remember').checked;
+  closeWindowsSignInDialog();
+  if (sendWindowsSignIn(call, password) && remember) await api.windowsPassword(call.id, password);
+}));
 for (const action of powerActions.keys()) {
   $('remote-power-' + action).addEventListener('click', () => selectPowerAction(action));
 }
@@ -5702,44 +5959,21 @@ $('wol-diagnostics-btn').addEventListener('click', run(async () => {
 }));
 $('service-status-btn').addEventListener('click', run(async () => {
   const status = await api.serviceStatus();
-  notice(`无人值守服务状态：${status.detail}`);
+  notice(status.detail);
 }));
-let draftPrivacyImage = '';
-function syncPrivacyModeFields() {
-  const mode = $('privacy-mode').value;
-  $('privacy-text-wrap').hidden = mode !== 'text';
-  $('privacy-image-wrap').hidden = mode !== 'image';
-}
-$('privacy-mode').addEventListener('change', syncPrivacyModeFields);
 $('privacy-settings-btn').addEventListener('click', () => {
   if (clientLocked()) return;
-  const cfg = profile?.privacySettings || { mode: 'black', text: '', imagePath: '', autoMute: false };
-  $('privacy-mode').value = cfg.mode || 'black';
-  $('privacy-text').value = cfg.text || '';
-  draftPrivacyImage = cfg.imagePath || '';
-  $('privacy-image-label').textContent = draftPrivacyImage ? draftPrivacyImage.split(/[\\/]/).pop() : '未选择图片';
-  $('privacy-auto-mute').checked = cfg.autoMute === true;
-  syncPrivacyModeFields();
+  $('privacy-auto-mute').checked = profile?.privacySettings?.autoMute === true;
   $('privacy-settings-dialog').showModal();
 });
-$('privacy-choose-image').addEventListener('click', run(async () => {
-  const picked = await api.choosePrivacyImage();
-  if (picked) {
-    draftPrivacyImage = picked;
-    $('privacy-image-label').textContent = picked.split(/[\\/]/).pop();
-  }
-}));
 $('privacy-settings-close').addEventListener('click', () => $('privacy-settings-dialog').close());
 $('privacy-settings-form').addEventListener('submit', run(async (event) => {
   event.preventDefault();
   profile.privacySettings = await api.privacySettings({
-    mode: $('privacy-mode').value,
-    text: $('privacy-text').value,
-    imagePath: draftPrivacyImage,
     autoMute: $('privacy-auto-mute').checked
   });
   $('privacy-settings-dialog').close();
-  notice('已保存防窥屏自定义设置。');
+  notice('已保存防窥屏设置。');
 }));
 $('win-ball-toggle').addEventListener('click', () => { $('win-ball-menu').hidden = !$('win-ball-menu').hidden; });
 $('win-ball-mini').addEventListener('click', () => invokeLocalShortcut('mini'));

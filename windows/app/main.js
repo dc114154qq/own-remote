@@ -4,7 +4,7 @@ const { app, BrowserWindow, clipboard, desktopCapturer, dialog, globalShortcut, 
 const { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign, timingSafeEqual, verify } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFile, spawn } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const WebSocket = require('ws');
 const { FileTransfer } = require('./file-transfer');
@@ -88,6 +88,7 @@ let updating = false;
 let reconnect;
 let allowHosting = false;
 let hostingPaused = false;
+let windowsSessionLocked = false;
 let selectedDisplay;
 let hostCode;
 let clientLockPrompt;
@@ -132,7 +133,7 @@ function findSession(id) {
 }
 const transfers = new FileTransfer(() => win, (id) => {
   const session = findSession(id);
-  if (ready && session && (session.authorized || session.authenticated) && session.permission.includes('files')) {
+  if (ready && session && !session.secureDesktop && (session.authorized || session.authenticated) && session.permission.includes('files')) {
     return JSON.stringify([profile.origin, profile.id, session.peer]);
   }
 }, showProtectedDialog);
@@ -295,7 +296,7 @@ async function runRemoteFolderOperation(id, operation) {
 
 function clipboardSession(id) {
   const session = active;
-  if (!clientLockPrompt && ready && session?.id === id && (session.authenticated || session.authorized) &&
+  if (!clientLockPrompt && ready && session?.id === id && !session.secureDesktop && (session.authenticated || session.authorized) &&
       !session.viewOnlyOverride && session.permission.includes('clipboard')) return session;
 }
 
@@ -407,6 +408,24 @@ function serviceHelperPath() {
   return path.join(source, 'uu-remote-service.exe');
 }
 
+function windowsSignInPassword(value) {
+  return typeof value === 'string' && value.length >= 1 && value.length <= 128 && !value.includes('\0');
+}
+
+function runWindowsSignIn(command, password) {
+  const helper = serviceHelperPath();
+  if (process.env.UU_QA_DIR || !fs.existsSync(helper)) return Promise.resolve(false);
+  const input = password === undefined ? null : Buffer.from(password, 'utf16le');
+  return new Promise((resolve) => {
+    const child = execFile(helper, [command], { windowsHide: true, timeout: 3500 }, (error) => {
+      input?.fill(0);
+      resolve(!error);
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(input ?? undefined);
+  });
+}
+
 function queryUnattendedServiceStatus() {
   if (process.env.UU_QA_DIR) return Promise.resolve({ installed: false, running: false, detail: 'QA 模式' });
   const sys32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
@@ -416,7 +435,7 @@ function queryUnattendedServiceStatus() {
         return resolve({ installed: false, running: false, detail: '未安装（可管理员运行 install-service.ps1 安装）' });
       }
       const running = /STATE\s*:\s*\d+\s+RUNNING/i.test(stdout);
-      resolve({ installed: true, running, detail: running ? 'UuRemoteService 运行中（支持 Ctrl+Alt+Del 与锁屏/UAC 交互）' : 'UuRemoteService 已安装但未启动' });
+      resolve({ installed: true, running, detail: running ? 'Ctrl+Alt+Del 辅助服务运行中' : 'Ctrl+Alt+Del 辅助服务已安装但未启动' });
     });
   });
 }
@@ -465,17 +484,6 @@ function updatePowerSaveBlocker() {
   }
 }
 
-function readPrivacySettings(value) {
-  const mode = value?.mode === 'text' || value?.mode === 'image' ? value.mode : 'black';
-  const text = typeof value?.text === 'string' ? value.text.trim().slice(0, 120) : '';
-  const imagePath = typeof value?.imagePath === 'string' && path.isAbsolute(value.imagePath) ? value.imagePath : '';
-  return { mode, text, imagePath, autoMute: value?.autoMute === true };
-}
-
-function escapeHtml(text) {
-  return String(text).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
-}
-
 function disablePrivacyScreen(notify = true) {
   const owner = privacyScreen;
   if (!owner) return;
@@ -492,8 +500,9 @@ function disablePrivacyScreen(notify = true) {
   }
 }
 
-function canShareScreen(session = active) {
-  return ready && allowHosting && !hostingPaused && session === active && session?.role === 'host' &&
+function canShareScreen(session = active, maintainCapture = false) {
+  return ready && allowHosting && (!hostingPaused || (maintainCapture && session?.secureDesktop === true)) &&
+    session === active && session?.role === 'host' &&
     session.authorized && session.permission.includes('view');
 }
 
@@ -971,7 +980,8 @@ async function preparePrivacyCover(owner, display) {
     cover.setOpacity(0);
     cover.setIgnoreMouseEvents(true);
     cover.setAlwaysOnTop(true, 'screen-saver');
-    await cover.loadURL(owner.url);
+    const blackCover = '<!doctype html><body style="margin:0;background:#000"></body>';
+    await cover.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(blackCover));
     if (!valid()) return;
     // Windows reports no capture affinity until the window has been shown.
     cover.showInactive();
@@ -991,8 +1001,7 @@ async function enablePrivacyScreen(session, remotely) {
   if (privacyScreen || !canEnablePrivacyScreen(session, remotely)) return;
   const displays = screen.getAllDisplays();
   if (!displays.some(({ id }) => String(id) === session.screen)) return;
-  const cfg = readPrivacySettings(profile?.privacySettings);
-  const owner = { covers: new Map(), session, url: privacyScreenUrl(cfg), controller: new AbortController(), enabled: false };
+  const owner = { covers: new Map(), session, controller: new AbortController(), enabled: false };
   privacyScreen = owner;
   try {
     const covers = await Promise.all(displays.map((display) => preparePrivacyCover(owner, display)));
@@ -1011,7 +1020,7 @@ async function enablePrivacyScreen(session, remotely) {
     if (!process.env.UU_QA_DIR) {
       try { globalShortcut.register('CommandOrControl+Alt+Shift+P', () => disablePrivacyScreen()); } catch {}
     }
-    if (cfg.autoMute && !hostOutputMute && profile?.hostOutputMuteAllowed === true) {
+    if (profile.privacySettings?.autoMute === true && !hostOutputMute && profile?.hostOutputMuteAllowed === true) {
       session.hostOutputMuteRenewed = performance.now();
       void setHostOutputMute({ id: session.id, muted: true, remote: false, audioWasPresent: false }).catch(() => {});
       owner.outputMute = hostOutputMute;
@@ -1038,25 +1047,6 @@ function canEnablePrivacyScreen(session, remotely) {
     (!remotely || canHostInput(session.id));
 }
 
-function privacyScreenUrl(cfg) {
-  let bodyContent = '<div>远程防窥模式已开启 · 按 Ctrl+Alt+Shift+P 可随时解除</div>';
-  let bodyStyle = 'margin:0;background:#000;color:#4a5568;font:16px Microsoft YaHei UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;user-select:none';
-  if (cfg.mode === 'text' && cfg.text) {
-    bodyContent = `<div style="text-align:center;padding:24px"><div style="font-size:28px;color:#e2e8f0;margin-bottom:12px">${escapeHtml(cfg.text)}</div><div style="font-size:13px;color:#718096">按 Ctrl+Alt+Shift+P 可随时解除防窥屏</div></div>`;
-  } else if (cfg.mode === 'image' && cfg.imagePath && fs.existsSync(cfg.imagePath)) {
-    try {
-      const img = nativeImage.createFromPath(cfg.imagePath);
-      if (!img.isEmpty()) {
-        const dataUrl = img.toDataURL();
-        bodyStyle = 'margin:0;background:#000;overflow:hidden;height:100vh;width:100vw;user-select:none';
-        bodyContent = `<img src="${dataUrl}" style="width:100vw;height:100vh;object-fit:cover;display:block">`;
-      }
-    } catch {}
-  }
-  const html = `<!doctype html><html><body style="${bodyStyle}">${bodyContent}</body></html>`;
-  return 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
-}
-
 function updateTrayMenu() {
   if (!tray) return;
   tray.setToolTip('Own Remote · ' + (allowHosting ? '已开启被控' : '未开启被控'));
@@ -1064,7 +1054,6 @@ function updateTrayMenu() {
     { label: '显示主窗口', click: () => { if (win && !win.isDestroyed()) { win.show(); win.focus(); } } },
     { label: allowHosting ? '被控状态：已开启' : '被控状态：已关闭', enabled: false },
     { type: 'separator' },
-    { label: '解除防窥屏', visible: Boolean(privacyScreen?.enabled), click: () => disablePrivacyScreen() },
     { label: '恢复本机声音', visible: hostOutputMute?.muted === true, click: () => {
       if (!hostOutputMute || hostOutputMute.session !== active) return;
       active.outputMuteRemoteSuppressed = true;
@@ -1488,10 +1477,44 @@ function validateOrigin(value) {
   return url.origin;
 }
 
+let savedBootProjection;
+
+function bootProfileProjection(value) {
+  if (!value?.name || !value.origin?.startsWith('https:') || value.startupDisplay === null || value.keepSessionOnLock === false) return '';
+  const trustedControllers = {};
+  for (const [peer, record] of Object.entries(value.trustedControllers || {})) {
+    if (!canonicalPeer(peer) || !record?.permissions?.includes('view')) continue;
+    trustedControllers[peer] = { permissions: record.permissions.filter((scope) => scope === 'view' || scope === 'input') };
+  }
+  if (!Object.keys(trustedControllers).length) return '';
+  return JSON.stringify({ id: value.id, origin: value.origin, name: value.name, key: value.key, trustedControllers,
+    startupDisplay: value.startupDisplay, keepSessionOnLock: value.keepSessionOnLock });
+}
+
+function syncBootProfile(value) {
+  if (!app.isPackaged || process.env.UU_QA_DIR) return;
+  const helper = serviceHelperPath();
+  if (!fs.existsSync(helper)) return;
+  const projection = bootProfileProjection(value);
+  const digest = createHash('sha256').update(projection).digest('hex');
+  if (digest === savedBootProjection) return;
+  const input = Buffer.from(projection);
+  try {
+    const result = spawnSync(helper, ['--save-boot-profile'], { input, windowsHide: true, timeout: 4000, stdio: ['pipe', 'ignore', 'ignore'] });
+    if (result.status === 2) { savedBootProjection = digest; return; }
+    if (result.error || result.status !== 0) throw Error('无法保存开机被控授权，请检查本机的 Own Remote 服务。');
+    savedBootProjection = digest;
+    if (projection && !app.getLoginItemSettings().openAtLogin) app.setLoginItemSettings({ openAtLogin: true });
+  } finally {
+    input.fill(0);
+  }
+}
+
 function persistProfile(value = profile) {
   const file = path.join(app.getPath('userData'), 'identity.bin');
   const staged = file + '.new';
   fs.writeFileSync(staged, safeStorage.encryptString(JSON.stringify(value)));
+  syncBootProfile(value);
   fs.renameSync(staged, file);
 }
 
@@ -1501,6 +1524,8 @@ function loadProfile() {
   if (fs.existsSync(file)) {
     profile = JSON.parse(safeStorage.decryptString(fs.readFileSync(file)));
     privateKey = createPrivateKey({ key: decode(profile.key), format: 'der', type: 'pkcs8' });
+    try { syncBootProfile(profile); }
+    catch (error) { app.whenReady().then(() => dialog.showErrorBox('开机被控不可用', error.message)); }
     return;
   }
 
@@ -1808,7 +1833,18 @@ function remoteAuthorizationEnded(peer, fileOnly) {
 function handleServerSessionEnd(id, reason) {
   const session = findSession(id);
   if (!session) return;
-  if (reason === 'device-revoked') {
+  if (reason === 'windows-desktop-ready' && session === active && session.role === 'controller' &&
+      session.windowsBoot && rememberedPermissions(session.peer, ['view'])) {
+    const { id, peer, requested: permission, audioMode, quickView } = session;
+    controllerRecovery = {
+      id, peer, permission, audioMode, quickView, fresh: true,
+      expires: performance.now() + SIGNALING_RECOVERY_MS,
+      timeout: setTimeout(() => clearControllerRecovery('等待 Windows 桌面启动超时，请重新连接。'), SIGNALING_RECOVERY_MS),
+      poll: setInterval(() => { if (ready) requestDevicePresence(); }, 1000)
+    };
+    closeSession('Windows 已登录，正在连接桌面…', false, true, true);
+    requestDevicePresence();
+  } else if (reason === 'device-revoked') {
     const peer = session.peer;
     const message = '信令服务器已撤销远端设备。';
     if (activeFileSession?.peer === peer) closeFileSession(message, false, true);
@@ -1873,7 +1909,7 @@ function recoverController(devices) {
     return;
   }
   if (!target.online) return;
-  const session = openController(recovery.peer, '', recovery.permission, recovery.audioMode, recovery.id, recovery.quickView);
+  const session = openController(recovery.peer, '', recovery.permission, recovery.audioMode, recovery.fresh ? undefined : recovery.id, recovery.quickView);
   clearControllerRecovery();
   session.recoveryExpires = recovery.expires;
   session.recoveryTimeout = setTimeout(() => {
@@ -2020,12 +2056,19 @@ async function permitHost(from, message, payload) {
     controller && (tcpOnly ? controller.permissions.includes('input') : permissions.every((permission) => controller.permissions.includes(permission)));
   const hasGrant = Array.isArray(controller?.permissions) &&
     controller.permissions.includes(fileOnly ? 'files' : tcpOnly ? 'input' : 'view');
+  const lockedHost = windowsSessionLocked && !dataOnly && hasGrant && payload.proof === undefined;
+  const allowLockedHost = lockedHost && profile.keepSessionOnLock !== false;
   if (!hasPin && payload.proof === undefined && !hasGrant) {
     forward({ peer: from, id: message.session }, 'close', { reason: 'authorization-revoked' });
     return;
   }
+  if (lockedHost && allowHosting && !allowLockedHost) {
+    forward({ peer: from, id: message.session }, 'close', { reason: 'windows-locked' });
+    return;
+  }
   if (!acceptsSeparateAudio(payload.sdp, dataOnly, payload.separateAudio) ||
-      !allowHosting || hostingPaused || (fileOnly ? activeFileSession : active) || clientLockPrompt || hostAppDialogActive || displayModeConsentActive ||
+      !allowHosting || (hostingPaused && !allowLockedHost) || (fileOnly ? activeFileSession : active) ||
+      clientLockPrompt || hostAppDialogActive || displayModeConsentActive ||
       displayModeOwner?.releasing || displayModeLockPending ||
       (!dataOnly && !selectedDisplay) || payload.restart === true ||
       (recovering && !validRecovery) || (!hasPin && (!hasGrant || payload.proof !== undefined))) {
@@ -2054,6 +2097,7 @@ async function permitHost(from, message, payload) {
     separateAudio,
     cursorOffer,
     audioRequested,
+    secureDesktop: allowLockedHost,
     relayFallback: !dataOnly && profile.relayFallbackEnabled === true && payload.relayFallback === true,
     pairSecret: hasPin ? pin.secret : undefined,
     recoverFrom: recovering ? ticket.id : undefined,
@@ -2154,14 +2198,15 @@ async function permitHost(from, message, payload) {
     ? '已连接文件传输。打开客户端可结束会话。'
     : tcpOnly
       ? '已连接独立 TCP 端口映射（无画面）。打开客户端可结束会话。'
-      : '这台电脑已开始共享屏幕。打开客户端可结束会话。' }).show();
+      : session.secureDesktop ? '已配对的设备正在等待 Windows 解锁。'
+        : '这台电脑已开始共享屏幕。打开客户端可结束会话。' }).show();
   const { sdp } = partitionDescription(payload.sdp, false, true);
   const initialQuality = !hasPin && !dataOnly && session.permission.includes('view')
     ? startupVideoQuality(payload.initialQuality) : undefined;
   session.initialQuality = initialQuality;
   announce('host-offer', { id: session.id, peer: from, sdp, display: session.screen,
     permissions: session.permission, directOnly: true, relayFallback: session.relayFallback, separateAudio, audioRequested, cursorOffer, initialQuality,
-    diagnosticId: diagnosticId(session) });
+    secureDesktop: session.secureDesktop, diagnosticId: diagnosticId(session) });
   for (const candidate of session.incoming) announce('candidate', { id: session.id, candidate });
   session.incoming = [];
 }
@@ -2221,6 +2266,7 @@ async function receiveSignal(from, message) {
     let reason = '对方已断开连接。';
     if (initialRejection) {
       if (payload.reason === 'direct-only-required') reason = '对端要求 P2P UDP 直连，请更新远程客户端。';
+      else if (payload.reason === 'windows-locked') reason = '被控电脑已锁定，请在电脑上解锁 Windows 后重试。';
       else if (session.fileOnly) reason = '对端未接受文件传输，请检查其被控状态和文件授权。';
       else if (session.tcpOnly) reason = '对端未接受独立端口映射，请检查其被控状态和操控授权。';
       else reason = '被控电脑未接受连接，请检查其被控状态和客户端版本。';
@@ -2239,7 +2285,7 @@ async function receiveSignal(from, message) {
     const turn = payload.turn === true;
     if ((turn ? payload.directOnly !== false || !session.relayFallback : payload.directOnly !== true || payload.turn !== false) ||
         (session.usingRelay && !turn) || !session.directRestart || session.restartPending ||
-        !allowHosting || hostingPaused || payload.proof !== undefined || payload.recoverFrom !== undefined) return;
+        !allowHosting || (hostingPaused && !session.secureDesktop) || payload.proof !== undefined || payload.recoverFrom !== undefined) return;
     if (!Number.isSafeInteger(payload.issuedAt) || Math.abs(Date.now() - payload.issuedAt) > 60_000 ||
         payload.issuedAt <= (session.lastRestartTime || 0)) return;
     if ((payload.separateAudio === true) !== session.separateAudio ||
@@ -2291,6 +2337,10 @@ async function receiveSignal(from, message) {
       return;
     }
     const granted = sessionPermissions(payload.permissions);
+    const windowsBoot = payload.windowsBoot === true;
+    if (windowsBoot && (session.fileOnly || session.tcpOnly || session.pairSecret || session.recoverFrom ||
+        payload.remembered !== true || !rememberedPermissions(from, granted) ||
+        granted.some((scope) => scope !== 'view' && scope !== 'input'))) return;
     if (isFileOnly(granted) !== session.fileOnly || isTcpOnly(granted) !== session.tcpOnly ||
         ((session.fileOnly || session.tcpOnly) && (payload.remembered !== true || payload.proof !== undefined))) return;
     if (!session.answerFingerprint && session.recoverFrom &&
@@ -2325,12 +2375,13 @@ async function receiveSignal(from, message) {
       session.separateAudioApplied = separateAudio;
       session.cursorOverlay = cursorOverlay;
       session.androidPlaybackAudio = androidPlaybackAudio;
+      session.windowsBoot = windowsBoot;
       if (granted.includes('view') && payload.androidScreenShare !== true) {
         session.maxCustomBitrateKbps = customBitrateCapability(payload.maxCustomBitrateKbps);
         session.qualityPresets = payload.qualityPresets === true;
       }
       const remembered = payload.remembered === true;
-      if (!session.fileOnly && !session.tcpOnly && !session.quickView && !clientLocked() && !clientLockPrompt) {
+      if (!windowsBoot && !session.fileOnly && !session.tcpOnly && !session.quickView && !clientLocked() && !clientLockPrompt) {
         let authorizedPermissions = granted;
         if (remembered && payload.authorizedPermissions !== undefined) {
           const authorized = sessionPermissions(payload.authorizedPermissions);
@@ -2341,6 +2392,7 @@ async function receiveSignal(from, message) {
           remembered, permissions: granted, authorizedPermissions,
           audioMode: session.recoverFrom ? savedAudioMode(from) : session.audioMode
         };
+        if (!remembered || !authorizedPermissions.includes('input')) delete profile.trustedHosts[from].windowsPassword;
         persistProfile();
         publishLocalDevices();
         requestDevicePresence();
@@ -2656,8 +2708,10 @@ function localInputSuspended() {
   return Boolean(clientLockPrompt) || protectedDialogActive || clipboardImages.prompting() || displayModeOwner?.changing === true;
 }
 
-function canHostInput(id) {
-  return active?.id === id && active?.role === 'host' && active.authorized && allowHosting && !hostingPaused &&
+function canHostInput(id, allowSecureAttention = false) {
+  const secureAttention = allowSecureAttention && windowsSessionLocked && active?.secureDesktop === true &&
+    profile.trustedControllers[active.peer]?.permissions?.includes('input') === true;
+  return active?.id === id && active?.role === 'host' && active.authorized && allowHosting && (!hostingPaused || secureAttention) &&
     active.permission.includes('input') && !active.viewOnlyOverride && ready && !localInputSuspended();
 }
 
@@ -3065,22 +3119,25 @@ async function launchSessionApp(value) {
   }
 }
 
+function startInputHelper() {
+  const helper = spawn(inputHelperPath(), [], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+  inputHelper = helper;
+  const previousDrain = inputDrain;
+  const closed = new Promise((resolve) => helper.once('close', () => resolve(true)));
+  const drain = previousDrain ? Promise.all([previousDrain, closed]).then(() => true) : closed;
+  inputDrain = drain;
+  void drain.then(() => { if (inputDrain === drain) inputDrain = undefined; });
+  const forget = () => { if (inputHelper === helper) inputHelper = undefined; };
+  helper.on('error', () => {
+    forget();
+    announce('notice', { message: '无法启动 Windows 输入助手。' });
+  });
+  helper.on('exit', forget);
+  helper.stdin.on('error', forget);
+}
+
 function writeInputCommands(commands) {
-  if (!inputHelper) {
-    const helper = spawn(inputHelperPath(), [], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
-    inputHelper = helper;
-    const previousDrain = inputDrain;
-    const closed = new Promise((resolve) => helper.once('close', () => resolve(true)));
-    const drain = previousDrain ? Promise.all([previousDrain, closed]).then(() => true) : closed;
-    inputDrain = drain;
-    void drain.then(() => { if (inputDrain === drain) inputDrain = undefined; });
-    helper.on('error', () => {
-      if (inputHelper === helper) inputHelper = undefined;
-      announce('notice', { message: '无法启动 Windows 输入助手。' });
-    });
-    helper.on('exit', () => { if (inputHelper === helper) inputHelper = undefined; });
-    helper.stdin.on('error', () => { if (inputHelper === helper) inputHelper = undefined; });
-  }
+  if (!inputHelper) startInputHelper();
   const batch = commands.join('\n') + '\n';
   if (inputHelper?.stdin.writable && inputHelper.stdin.writableLength + Buffer.byteLength(batch) <= 16384) {
     inputHelper.stdin.write(batch);
@@ -3198,7 +3255,7 @@ function bindIpc() {
       minimizeToTray: profile.minimizeToTray !== false,
       preventSleep: profile.preventSleep !== false,
       lockOnDisconnect: profile.lockOnDisconnect === true,
-      keepSessionOnLock: profile.keepSessionOnLock === true,
+      keepSessionOnLock: profile.keepSessionOnLock !== false,
       displayModesEnabled: profile.displayModesEnabled === true,
       hostOutputMuteAllowed: profile.hostOutputMuteAllowed === true,
       virtualDisplayAllowed: profile.virtualDisplayAllowed === true,
@@ -3206,7 +3263,7 @@ function bindIpc() {
       virtualGamepadAllowed: profile.virtualGamepadAllowed === true,
       diskMountAllowed: profile.diskMountAllowed === true,
       wolRelayAllowed: profile.wolRelayAllowed === true,
-      privacySettings: readPrivacySettings(profile.privacySettings),
+      privacySettings: { autoMute: profile.privacySettings?.autoMute === true },
       launchAtLogin,
       localShortcuts: readLocalShortcuts(profile.localShortcuts),
       clientLock: clientLock.status(),
@@ -3437,19 +3494,10 @@ function bindIpc() {
   });
   handle('remote:toggle-all-windows', () => toggleAllWindows());
   handleSetting('remote:privacy-settings', (value) => {
-    const privacySettings = readPrivacySettings(value);
+    const privacySettings = { autoMute: value?.autoMute === true };
     profile = { ...profile, privacySettings };
     persistProfile();
     return privacySettings;
-  });
-  handleSetting('remote:privacy-choose-image', async () => {
-    const selected = await showProtectedDialog(() => dialog.showOpenDialog(win, {
-      title: '选择防窥屏自定义壁纸图片',
-      properties: ['openFile', 'dontAddToRecent'],
-      filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }]
-    }), new AbortController().signal);
-    if (!selected || selected.canceled || !selected.filePaths?.length) return null;
-    return selected.filePaths[0];
   });
   handleSetting('remote:wol-relay-allowed', (enabled) => {
     if (typeof enabled !== 'boolean') throw Error('WoL 代理选项无效。');
@@ -3541,7 +3589,7 @@ function bindIpc() {
 
   handle('remote:power', async ({ id, action, request } = {}) => {
     const session = active;
-    if (!canHostInput(id) || !session.established || session.restartPending || session.powerInFlight ||
+    if (!canHostInput(id, action === 'cad') || !session.established || session.restartPending || session.powerInFlight ||
         !['lock', 'restart', 'shutdown', 'cad'].includes(action)) return false;
     if (request !== undefined) {
       if (typeof request !== 'string' || !/^[a-f0-9]{32}$/.test(request)) return false;
@@ -3555,6 +3603,37 @@ function bindIpc() {
     } finally {
       session.powerInFlight = false;
     }
+  });
+
+  handle('remote:windows-sign-in', async ({ id, password } = {}) => {
+    const session = active;
+    if (!session?.secureDesktop || !canHostInput(id, true) || !session.established || session.restartPending ||
+        session.signInInFlight) return false;
+    if (password === undefined) return runWindowsSignIn('--windows-sign-in-available');
+    if (!windowsSignInPassword(password)) return false;
+    session.signInInFlight = true;
+    try {
+      return await runWindowsSignIn('--windows-sign-in', password);
+    } finally {
+      session.signInInFlight = false;
+    }
+  });
+
+  handle('remote:windows-password', ({ id, password } = {}) => {
+    const session = active;
+    if (!ready || session?.id !== id || session.role !== 'controller' || !session.authenticated || !session.established ||
+        session.restartPending || session.viewOnlyOverride || !session.permission.includes('input') ||
+        !rememberedPermissions(session.peer, ['view', 'input']) || clientLocked() || clientLockPrompt) return null;
+    const entry = profile.trustedHosts[session.peer];
+    if (password === undefined) return windowsSignInPassword(entry.windowsPassword) ? entry.windowsPassword : null;
+    if (password !== null && !windowsSignInPassword(password)) return false;
+    const updated = { ...entry };
+    if (password === null) delete updated.windowsPassword;
+    else updated.windowsPassword = password;
+    const next = { ...profile, trustedHosts: { ...profile.trustedHosts, [session.peer]: updated } };
+    persistProfile(next);
+    profile = next;
+    return true;
   });
 
   handle('remote:save-macs', ({ peer, macs }) => {
@@ -3894,6 +3973,7 @@ function bindIpc() {
   handle('remote:established', (id) => {
     const session = findSession(id);
     if (!ready || !session || !(session.authenticated || session.authorized)) return false;
+    if (!session.established && !inputHelper && !inputDrain && canHostInput(id)) startInputHelper();
     session.established = true;
     clearTimeout(session.recoveryTimeout);
     return true;
@@ -3931,7 +4011,7 @@ function bindIpc() {
     if (!fs.existsSync(binary)) return false;
     const target = { frame: win.webContents.mainFrame, token };
     const permittedDisplay = session.screen;
-    const available = () => canShareScreen(session) && session.nativeCapture?.target === target &&
+    const available = () => canShareScreen(session, true) && session.nativeCapture?.target === target &&
       session.screen === permittedDisplay && win && !win.isDestroyed() && win.webContents.mainFrame === target.frame &&
       target.frame.url === DISPLAY_URI;
     const worker = openNativeCapture({ binary, bounds, target, sharedTexture, available,
@@ -4242,6 +4322,63 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'index.html'));
 }
 
+function pauseHosting(message) {
+  hostingPaused = true;
+  finishClientLockPrompt(clientLockPrompt);
+  hostCode = undefined;
+  closeSession(message, true);
+  if (activeFileSession) closeFileSession(message, true);
+  announce('pin-cleared');
+  announce('display-change');
+}
+
+function onWindowsLocked() {
+  windowsSessionLocked = true;
+  const session = active;
+  if (profile?.keepSessionOnLock === false || session?.role !== 'host' || !session.established ||
+      session.fileOnly || session.tcpOnly) {
+    pauseHosting('Windows 已锁定，会话已断开。');
+    updatePowerSaveBlocker();
+    return;
+  }
+  hostingPaused = true;
+  session.secureDesktop = true;
+  hostCode = undefined;
+  hostRecovery = undefined;
+  disablePrivacyScreen();
+  finishClientLockPrompt(clientLockPrompt);
+  stopInput();
+  stopClipboardWatcher();
+  clipboardImages.cancel(session.id);
+  clearSessionAppsRoute(session);
+  closeTcpMapping(session, true);
+  closeDiskMount(session, true);
+  stopHostGamepad(session);
+  releaseHostOutputMute(session);
+  closeHostInk(session, true);
+  revokePreviewInput(session, true);
+  session.remoteFolderRouteVerified = false;
+  closeRemoteFolderScope(session);
+  closeHostDropWindow();
+  void transfers.close(session.id).catch(() => {});
+  if (activeFileSession) closeFileSession('Windows 已锁定，独立文件会话已断开。', true);
+  announce('pin-cleared');
+  announce('secure-desktop-state', { id: session.id, locked: true });
+  updatePowerSaveBlocker();
+  announce('display-change');
+}
+
+function resumeHosting(locked) {
+  windowsSessionLocked = hostingPaused = locked;
+  if (!locked && active?.secureDesktop) {
+    active.secureDesktop = false;
+    startClipboardWatcher(active);
+    announce('secure-desktop-state', { id: active.id, locked: false });
+  }
+  updatePowerSaveBlocker();
+  announce('display-change');
+}
+
 if (process.platform !== 'win32') app.exit(1);
 // This process serves one packaged page. Private interface candidates are
 // released through signaling only after the peer authenticates the session.
@@ -4276,7 +4413,7 @@ app.whenReady().then(() => {
   protocol.handle(remoteMediaScheme, remoteMedia.serve);
   clientLock.start();
   restoreStartupHosting();
-  hostingPaused = powerMonitor.getSystemIdleState(1) === 'locked';
+  windowsSessionLocked = hostingPaused = powerMonitor.getSystemIdleState(1) === 'locked';
   bindIpc();
   registerBossShortcut();
   createWindow();
@@ -4330,41 +4467,10 @@ app.whenReady().then(() => {
     announce('display-change');
     app.emit('uu-invalidate-desktop-sources', true);
   });
-  const pauseHosting = (message) => {
-    hostingPaused = true;
-    finishClientLockPrompt(clientLockPrompt);
-    hostCode = undefined;
-    closeSession(message, true);
-    if (activeFileSession) closeFileSession(message, true);
-    announce('pin-cleared');
-    announce('display-change');
-  };
-  const resumeHosting = () => {
-    hostingPaused = powerMonitor.getSystemIdleState(1) === 'locked';
-    if (!hostingPaused && active?.secureDesktop) {
-      active.secureDesktop = false;
-      announce('secure-desktop-state', { id: active.id, locked: false });
-    }
-    updatePowerSaveBlocker();
-    announce('display-change');
-  };
-  powerMonitor.on('lock-screen', () => {
-    if (profile?.keepSessionOnLock === true && active?.role === 'host' && active.established && !active.fileOnly && !active.tcpOnly) {
-      disablePrivacyScreen();
-      finishClientLockPrompt(clientLockPrompt);
-      hostCode = undefined;
-      active.secureDesktop = true;
-      announce('pin-cleared');
-      announce('secure-desktop-state', { id: active.id, locked: true });
-      updatePowerSaveBlocker();
-      return;
-    }
-    pauseHosting('Windows 已锁定，会话已断开。');
-    updatePowerSaveBlocker();
-  });
+  powerMonitor.on('lock-screen', onWindowsLocked);
   powerMonitor.on('suspend', () => { pauseHosting('Windows 已暂停，会话已断开。'); updatePowerSaveBlocker(); });
-  powerMonitor.on('unlock-screen', resumeHosting);
-  powerMonitor.on('resume', resumeHosting);
+  powerMonitor.on('unlock-screen', () => resumeHosting(false));
+  powerMonitor.on('resume', () => resumeHosting(powerMonitor.getSystemIdleState(1) === 'locked'));
   connect();
 }).catch((error) => {
   dialog.showErrorBox('无法启动远程桌面', error.message);

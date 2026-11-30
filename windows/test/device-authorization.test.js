@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { generateKeyPairSync, randomBytes, randomUUID, sign } = require('node:crypto');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
@@ -23,6 +24,8 @@ function fixture(nativeWorker) {
   const handlers = new Map();
   const events = [];
   const outgoing = [];
+  const writtenInput = [];
+  let inputStarts = 0;
   const confirmations = [];
   let saved;
   let consentCount = 0;
@@ -71,6 +74,11 @@ function fixture(nativeWorker) {
     data.end = handleServerSessionEnd;
     data.dropSignal = () => closeAfterSignalingLoss('offline', true);
     data.state = () => ({ active, activeFileSession, hostRecovery, controllerRecovery });
+    data.lockWindows = () => onWindowsLocked();
+    data.unlockWindows = () => resumeHosting(false);
+    data.trustController = (permissions) => { profile.trustedControllers[data.viewer.id] = { permissions }; };
+    data.canInput = (id, allowSecureAttention) => canHostInput(id, allowSecureAttention);
+    data.bootProfileProjection = bootProfileProjection;
     data.trustHost = (peer, grant) => { profile.trustedHosts[peer] = grant; };
     data.setQuality = (quality) => {
       profile.videoQualityByOrigin = updateVideoQualityChoice(profile.videoQualityByOrigin, profile.origin, data.viewer.id, quality);
@@ -83,6 +91,21 @@ function fixture(nativeWorker) {
     require(name) {
       if (name === 'electron') return electron;
       if (name === 'ws') return { OPEN: 1 };
+      if (name === 'node:child_process') return {
+        ...require(name),
+        spawn(file, args) {
+          assert.equal(path.basename(file), 'RemoteInput.exe');
+          assert.deepEqual([...args], []);
+          inputStarts++;
+          const child = new EventEmitter();
+          child.stdin = Object.assign(new EventEmitter(), {
+            writable: true, writableLength: 0,
+            write(command) { writtenInput.push(command); },
+            end(command) { writtenInput.push(command); child.emit('close'); }
+          });
+          return child;
+        }
+      };
       if (name === 'node:fs') return { existsSync: () => Boolean(nativeWorker),
         writeFileSync: (_target, value) => { saved = JSON.parse(value); }, renameSync() {} };
       if (name === './native-capture' && nativeWorker) return { openNativeCapture: nativeWorker };
@@ -110,7 +133,7 @@ function fixture(nativeWorker) {
     return message && { id: message.session, ...JSON.parse(Buffer.from(message.body, 'base64url')) };
   };
   return { ...data, ipc, events, offer, peerSignal, lastClose, confirmations,
-    consentCount: () => consentCount, saved: () => saved };
+    consentCount: () => consentCount, saved: () => saved, writtenInput, inputStarts: () => inputStarts };
 }
 
 test('registered devices host on the primary screen by default and a saved stop stays off', async () => {
@@ -123,6 +146,104 @@ test('registered devices host on the primary screen by default and a saved stop 
   await f.ipc('remote:hosting', { enabled: false });
   assert.equal(f.saved().startupDisplay, null);
   assert.equal(f.startupHosting('Fixture', f.saved().startupDisplay), undefined);
+});
+
+test('Windows lock retains an established session and suspends host access until local unlock', async () => {
+  const f = fixture();
+  f.trustController(['view', 'input', 'files']);
+  const id = await f.offer();
+  assert.equal(await f.ipc('remote:established', id), true);
+  const fileId = await f.offer({ permissions: ['files'], fileOnly: true });
+  assert.equal(f.state().activeFileSession.id, fileId);
+  assert.equal(f.canInput(id), true);
+
+  f.lockWindows();
+  assert.equal(f.state().active.id, id);
+  assert.equal(f.state().activeFileSession, undefined);
+  assert.equal(f.canInput(id), false);
+  assert.equal(f.canInput(id, true), true);
+  assert.equal(await f.ipc('remote:power', { id, action: 'restart' }), false);
+  const pending = await f.offer();
+  assert.deepEqual(f.lastClose(), { id: pending });
+
+  f.trustController(['view']);
+  assert.equal(f.canInput(id, true), false);
+  f.trustController(['view', 'input']);
+  f.unlockWindows();
+  assert.equal(f.canInput(id), true);
+  f.close();
+});
+
+test('after Windows locks, remembered peers can connect and wait for the desktop to unlock', async () => {
+  const f = fixture();
+  f.lockWindows();
+  const blocked = await f.offer();
+  assert.deepEqual(f.lastClose(), { id: blocked, reason: 'authorization-revoked' });
+
+  f.trustController(['view', 'input', 'files']);
+  const fileAttempt = await f.offer({ permissions: ['files'], fileOnly: true });
+  assert.equal(f.state().activeFileSession, undefined);
+  assert.equal(f.lastClose().id, fileAttempt);
+  const id = await f.offer();
+  assert.equal(f.state().active.id, id);
+  assert.equal(f.state().active.secureDesktop, true);
+  assert.equal(f.events.find(({ type, id: session }) => type === 'host-offer' && session === id).secureDesktop, true);
+  assert.equal(f.ipc('remote:established', id), true);
+  assert.equal(f.inputStarts(), 0);
+  assert.equal(f.canInput(id), false);
+  await assert.rejects(async () => f.ipc('remote:capture-request', { id }), /未授权屏幕共享/);
+  assert.equal(f.consentCount(), 0);
+
+  f.unlockWindows();
+  assert.equal(f.state().active.id, id);
+  assert.equal(f.state().active.secureDesktop, false);
+  assert.equal(f.canInput(id), true);
+  f.close();
+});
+
+test('an explicit lock-screen preference opt-out still rejects a new connection', async () => {
+  const f = fixture();
+  f.trustController(['view', 'input']);
+  f.ipc('remote:preferences', { keepSessionOnLock: false });
+  f.lockWindows();
+  const id = await f.offer();
+  assert.equal(f.state().active, undefined);
+  assert.deepEqual(f.lastClose(), { id, reason: 'windows-locked' });
+});
+
+test('boot profile contains only the identity and current desktop grants', () => {
+  const f = fixture();
+  const profile = {
+    id: f.host.id, key: 'fixture-signing-key', origin: 'https://fixture.test', name: 'Fixture', startupDisplay: '101',
+    contactsByOrigin: { 'https://fixture.test': { [f.viewer.id]: 'Private alias' } },
+    trustedHosts: { [f.viewer.id]: { windowsPassword: 'fixture-only' } },
+    trustedControllers: { [f.viewer.id]: { permissions: ['view', 'input', 'clipboard', 'files'] } }
+  };
+  const boot = JSON.parse(f.bootProfileProjection(profile));
+  assert.deepEqual(Object.keys(boot).sort(), ['id', 'key', 'name', 'origin', 'startupDisplay', 'trustedControllers']);
+  assert.deepEqual(boot.trustedControllers[f.viewer.id], { permissions: ['view', 'input'] });
+  assert.equal(f.bootProfileProjection({ ...profile, keepSessionOnLock: false }), '');
+  assert.equal(f.bootProfileProjection({ ...profile, startupDisplay: null }), '');
+  assert.equal(f.bootProfileProjection({ ...profile, trustedControllers: {} }), '');
+});
+
+test('a verified control session starts the native input helper before the first command', async () => {
+  const f = fixture();
+  f.trustController(['view', 'input']);
+  const viewer = await f.offer({ permissions: ['view'] });
+  assert.equal(f.ipc('remote:established', viewer), true);
+  assert.equal(f.inputStarts(), 0);
+  f.close();
+
+  const controller = await f.offer();
+  assert.equal(f.inputStarts(), 0);
+  assert.equal(f.ipc('remote:established', controller), true);
+  assert.equal(f.ipc('remote:established', controller), true);
+  assert.equal(f.inputStarts(), 1);
+  assert.deepEqual(f.writtenInput, []);
+  assert.equal(f.ipc('remote:input', { id: controller, event: { type: 'relbutton', button: 0, down: true } }), true);
+  f.close();
+  assert.deepEqual(f.writtenInput, ['relbutton|0|1\n', 'release\n']);
 });
 
 test('a first consent is scoped, remembered connections skip the dialog, and revocation closes desktop and file rooms', async () => {

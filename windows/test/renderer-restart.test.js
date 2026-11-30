@@ -6,18 +6,20 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const localShortcuts = require('../app/local-shortcuts');
+const motionInput = require('../app/motion-input');
 
 const script = new vm.Script(fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8') + `
   profile = { stuns: ['stun:127.0.0.1:9'], deviceOrganization: { groups: {}, assignments: {}, favorites: [] } };
   globalThis.scheduler = {
     create: createCall,
+    receiveInput: receiveReliableInput,
     schedule: scheduleDirectRestart,
     finish: finishRecovery,
     setCurrent(call) { current = call; }
   };
 `, { filename: 'renderer.js' });
 
-function harness({ repeat = true, count = 0, realDrop = false } = {}) {
+function harness({ repeat = true, count = 0, realDrop = false, input } = {}) {
   let now = 0;
   let nextTimer = 0;
   const timers = new Map();
@@ -27,6 +29,7 @@ function harness({ repeat = true, count = 0, realDrop = false } = {}) {
     profile: () => new Promise(() => {}),
     onFileDrop() {},
     onEvent() {},
+    input,
     async signal(id, kind, payload) { requests.push({ id, kind, ...payload, at: now }); return true; },
     async reportControllerFailure(id, reason) {
       assert.equal(reason, 'direct-unavailable');
@@ -50,6 +53,7 @@ function harness({ repeat = true, count = 0, realDrop = false } = {}) {
   }
   const context = vm.createContext({
     ...localShortcuts,
+    ...motionInput,
     window: { remote, addEventListener() {} },
     document: { getElementById: () => element, createElement: () => ({}), addEventListener() {} },
     performance: { now: () => now },
@@ -76,7 +80,7 @@ function harness({ repeat = true, count = 0, realDrop = false } = {}) {
   });
   setCurrent(call);
   return {
-    call, requests, closed, timers, schedule, finish,
+    call, requests, closed, timers, schedule, finish, ...context.scheduler,
     advanceTo(time) {
       assert.ok(time >= now);
       now = time;
@@ -90,6 +94,41 @@ function harness({ repeat = true, count = 0, realDrop = false } = {}) {
     }
   };
 }
+
+test('ordered host mouse and keyboard events reach the native queue without waiting for previous IPC replies', async () => {
+  const forwarded = [];
+  const pending = [];
+  const { receiveInput, setCurrent, closed } = harness({
+    input(id, event) {
+      assert.equal(id, 'host');
+      forwarded.push(event);
+      return new Promise((resolve) => { pending.push(resolve); });
+    }
+  });
+  const channel = { readyState: 'open', ordered: true, maxRetransmits: null, maxPacketLifeTime: null };
+  const call = {
+    id: 'host', role: 'host', permissions: ['view', 'input'], rtc: { connectionState: 'connected' },
+    channel, directPathVerified: true, motionInput: motionInput.createMotionInput(),
+    inputGeneration: 0, inputQueue: Promise.resolve()
+  };
+  setCurrent(call);
+  const events = [
+    { type: 'move', x: 0.2, y: 0.3 },
+    { type: 'button', button: 0, down: true, x: 0.2, y: 0.3 },
+    { type: 'move', x: 0.4, y: 0.5 },
+    { type: 'key', code: 'ShiftLeft', down: true },
+    { type: 'release' }
+  ];
+  const admitted = events.map((event) => receiveInput(call, event, JSON.stringify(event).length, channel));
+  try {
+    for (let step = 0; step < events.length * 4; step++) await Promise.resolve();
+    assert.deepEqual(forwarded, events);
+    assert.deepEqual(closed, []);
+  } finally {
+    for (const resolve of pending) resolve(true);
+  }
+  await Promise.all(admitted);
+});
 
 test('negotiated scheduler retries beyond the legacy cap at the interval and rolling boundaries', async () => {
   const { call, requests, timers, schedule, finish, advanceTo } = harness();

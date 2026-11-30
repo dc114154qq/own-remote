@@ -125,7 +125,7 @@ test('the extracted Windows and Android preset table selects by pixel area and F
 test('remembered encoding limits apply before the signed answer and a refused preset falls back', async () => {
   const source = fs.readFileSync(require.resolve('../app/renderer.js'), 'utf8');
   const encodingCode = source.slice(source.indexOf('async function setHostEncoding('), source.indexOf('async function activeOutboundVideoCodec('));
-  const startCode = source.slice(source.indexOf('async function startHost('), source.indexOf('const events = {'));
+  const startCode = source.slice(source.indexOf('function createLockedMedia('), source.indexOf('const events = {'));
   for (const mode of ['ready', 'after-description', 'refused']) {
     const events = [];
     const track = { kind: 'video', getSettings: () => ({ width: 1920, height: 1080 }) };

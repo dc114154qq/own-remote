@@ -62,6 +62,8 @@ internal fun proofsMatch(expected: String, actual: String): Boolean =
 internal fun normalizePreferredDisplay(value: String?): String? =
     value?.trim()?.takeIf { it.isNotEmpty() && it.length <= 64 && it.none(Char::isISOControl) }
 
+internal fun validWindowsPassword(value: String): Boolean = value.length in 1..128 && '\u0000' !in value
+
 internal class DeviceIdentity(context: Context) {
     private val preferences = context.getSharedPreferences("device-identity", Context.MODE_PRIVATE)
     private val alias = "own-remote/device-wrapping/v1"
@@ -147,6 +149,38 @@ internal class DeviceIdentity(context: Context) {
             SessionPermissions.decode(preferences.getInt(reconnectKey(origin, peer), -1))
         } else null
 
+    fun windowsPassword(origin: String, peer: String): String? {
+        if (quickPermissions(origin, peer)?.input != true) return null
+        val name = "windows-password:$origin:$peer"
+        return runCatching {
+            val encoded = fromBase64(preferences.getString(name, null) ?: return null, 600)
+            require(encoded.size in 29..600)
+            val wrappingKey = keyStore.getKey(alias, null) as SecretKey
+            val decoder = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.DECRYPT_MODE, wrappingKey, GCMParameterSpec(128, encoded.copyOfRange(0, 12)))
+                updateAAD(name.toByteArray(Charsets.UTF_8))
+            }
+            val plain = decoder.doFinal(encoded, 12, encoded.size - 12)
+            try { plain.toString(Charsets.UTF_8).takeIf(::validWindowsPassword) }
+            finally { plain.fill(0) }
+        }.getOrNull()
+    }
+
+    fun saveWindowsPassword(origin: String, peer: String, password: String?): Boolean {
+        val name = "windows-password:$origin:$peer"
+        if (password == null) return preferences.edit().remove(name).commit()
+        if (quickPermissions(origin, peer)?.input != true || !validWindowsPassword(password)) return false
+        return runCatching {
+            val encoder = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.ENCRYPT_MODE, keyStore.getKey(alias, null) as SecretKey)
+                updateAAD(name.toByteArray(Charsets.UTF_8))
+            }
+            val plain = password.toByteArray(Charsets.UTF_8)
+            try { preferences.edit().putString(name, base64(encoder.iv + encoder.doFinal(plain))).commit() }
+            finally { plain.fill(0) }
+        }.getOrDefault(false)
+    }
+
     fun requiresFreshCode(origin: String, peer: String): Boolean =
         !isTrusted(origin, peer) || preferences.getInt(reconnectKey(origin, peer), -1) == 0
 
@@ -166,6 +200,7 @@ internal class DeviceIdentity(context: Context) {
             ?: verifiedReconnectMask(previous, remembered, granted)
         if (next < 0) changes.remove(key) else changes.putInt(key, next)
         val authorized = authorizedKey(origin, peer)
+        if (remembered != true || (authorizedPermissions ?: granted).input == false) changes.remove("windows-password:$origin:$peer")
         when {
             remembered != true -> changes.remove(authorized)
             authorizedPermissions != null -> changes.putInt(authorized, authorizedPermissions.encode())
@@ -182,7 +217,7 @@ internal class DeviceIdentity(context: Context) {
 
     fun forget(origin: String, peer: String, hideFromList: Boolean = false) {
         val changes = preferences.edit().remove("peer:$origin:$peer").remove(reconnectKey(origin, peer))
-            .remove(authorizedKey(origin, peer)).remove(preferredDisplayKey(origin, peer))
+            .remove(authorizedKey(origin, peer)).remove(preferredDisplayKey(origin, peer)).remove("windows-password:$origin:$peer")
         if (hideFromList) changes.putStringSet("hidden-devices:$origin", hiddenDevices(origin) + peer)
         check(changes.commit())
     }

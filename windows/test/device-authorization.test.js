@@ -119,12 +119,15 @@ function fixture(nativeWorker, privacy) {
       if (name === './virtual-display' && privacy) return {
         ...require(path.join(appDir, 'virtual-display')),
         probeVirtualDisplayDriver: async () => ({ driverInstalled: privacy.installed, maxSlots: 4, monitors: [] }),
-        openVirtualDisplayGuardian() {
+        openVirtualDisplayGuardian(_helper, forPrivacy) {
+          privacy.usesSignedDriver = forPrivacy === true;
           let close;
           const closed = new Promise((resolve) => { close = resolve; });
           return {
             closed,
-            query: async () => ({ ok: true, state: { superTakeover: displayIds[0] === '303' } }),
+            query: async () => forPrivacy && !privacy.signedDriver
+              ? { ok: false, error: 'driver' }
+              : { ok: true, state: { superTakeover: displayIds[0] === '303' } },
             async superEnter(slot, width, height, hz, takeover) {
               assert.deepEqual([slot, width, height, hz, takeover], [0, 1920, 1080, 60, true]);
               privacy.updateDisplays(['303']);
@@ -183,7 +186,7 @@ test('registered devices host on the primary screen by default and a saved stop 
 });
 
 test('physical-screen privacy commits only after capture switches and then permits the same session to click', async () => {
-  const native = { installed: true };
+  const native = { installed: false, signedDriver: true };
   const f = fixture(undefined, native);
   f.trustController(['view', 'input']);
   f.setVirtualDisplayAllowed(true);
@@ -198,6 +201,7 @@ test('physical-screen privacy commits only after capture switches and then permi
   const click = () => f.ipc('remote:input', { id, event: { type: 'button', button: 0, down: true, x: 0.25, y: 0.25 } });
 
   assert.equal((await toggle(true)).display, '303');
+  assert.equal(native.usesSignedDriver, true);
   assert.equal(f.privacyEnabled(), false);
   assert.equal(click(), false);
   assert.equal(switchDisplay('303').current, '303');
@@ -235,7 +239,7 @@ test('privacy requires local permission and a driver, and leaves input on the or
   assert.equal(f.ipc('remote:view-only', { id, enabled: false }), true);
   assert.equal(f.privacyEnabled(), false);
   assert.equal(f.ipc('remote:input', { id, event: { type: 'move', x: 0.3, y: 0.3 } }), true);
-  assert.equal(native.stopped, undefined);
+  assert.equal(native.stopped, true);
   f.close();
 });
 

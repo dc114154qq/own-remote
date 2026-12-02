@@ -19,6 +19,7 @@ const result = spawnSync(compiler, [
   path.join(__dirname, 'app', 'RemoteDisplayModes.cs'),
   path.join(__dirname, 'app', 'RemoteOutputMute.cs'),
   path.join(__dirname, 'app', 'RemoteVirtualDisplay.cs'),
+  path.join(__dirname, 'app', 'RemotePrivacyDisplay.cs'),
   path.join(__dirname, 'app', 'RemoteGamepad.cs'),
   path.join(__dirname, 'app', 'RemoteDiskMount.cs')
 ], { stdio: 'inherit' });

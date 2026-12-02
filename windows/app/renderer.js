@@ -728,8 +728,8 @@ async function setHostPreview(call, target, request, slotIndex = 0) {
 }
 
 const privacyErrors = {
-  driver: '被控电脑需要安装 Own Remote 虚拟显示驱动。',
-  'driver-access': '无法打开被控电脑的虚拟显示驱动。请检查驱动，并以管理员身份运行 Own Remote。',
+  driver: '请在被控电脑打开「设置 → 网络 → 下载防窥驱动」并安装。',
+  'driver-access': '请确认被控电脑已安装 Parsec 官方虚拟显示驱动，然后重新启动 Own Remote。',
   permission: '请在被控电脑设置中允许远程虚拟屏操作，并使用已配对的设备。',
   busy: '显示器正在切换或被占用，请结束其他虚拟屏或分辨率操作后重试。',
   topology: 'Windows 无法将画面切换到虚拟屏。',
@@ -5988,6 +5988,7 @@ $('privacy-settings-btn').addEventListener('click', () => {
   $('privacy-auto-mute').checked = profile?.privacySettings?.autoMute === true;
   $('privacy-settings-dialog').showModal();
 });
+$('download-privacy-driver').addEventListener('click', run(() => api.downloadPrivacyDriver()));
 $('privacy-settings-close').addEventListener('click', () => $('privacy-settings-dialog').close());
 $('privacy-settings-form').addEventListener('submit', run(async (event) => {
   event.preventDefault();

@@ -4508,8 +4508,8 @@ open class MainActivity : Activity() {
         privacyButton.text = if (enabled) "关防窥" else "防窥"
         syncDrawerTileStyles()
         if (failed) showBanner(when (error) {
-            "driver" -> "被控电脑需要安装 Own Remote 虚拟显示驱动"
-            "driver-access" -> "请检查虚拟显示驱动，并以管理员身份运行被控端"
+            "driver" -> "请在被控电脑打开「设置 → 网络 → 下载防窥驱动」并安装"
+            "driver-access" -> "请确认被控电脑已安装 Parsec 虚拟显示驱动，然后重新启动 Own Remote"
             "permission" -> "请在被控电脑设置中允许远程虚拟屏操作"
             "busy" -> "被控电脑显示器正在切换或被占用"
             "topology" -> "Windows 无法将画面切换到虚拟屏"

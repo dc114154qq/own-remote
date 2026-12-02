@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-public static class RemoteVirtualDisplay
+public static partial class RemoteVirtualDisplay
 {
     private static readonly Guid DriverInterfaceGuid = new Guid("88434b0b-76bb-4c03-b786-29ce786891cc");
     private const uint IOCTL_QUERY = 0x00222000u;   // CTL_CODE(0x22, 0x800, 0, FILE_READ_ACCESS)
@@ -182,9 +182,8 @@ public static class RemoteVirtualDisplay
     [DllImport("user32.dll")]
     private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_TARGET_DEVICE_NAME name);
 
-    private static string FindDevicePath()
+    private static string FindDevicePath(Guid guid)
     {
-        Guid guid = DriverInterfaceGuid;
         IntPtr infoSet = SetupDiGetClassDevs(ref guid, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
         if (infoSet == IntPtr.Zero || infoSet == new IntPtr(-1)) return null;
         try
@@ -209,7 +208,7 @@ public static class RemoteVirtualDisplay
 
     private static IntPtr OpenDriver(bool write)
     {
-        string path = FindDevicePath();
+        string path = FindDevicePath(DriverInterfaceGuid);
         if (string.IsNullOrEmpty(path)) return IntPtr.Zero;
         IntPtr handle = CreateFile(path, write ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
@@ -289,19 +288,24 @@ public static class RemoteVirtualDisplay
     private static bool IsRequestedVirtualTarget(DISPLAYCONFIG_PATH_TARGET_INFO target, uint slot)
     {
         if (target.OutputTechnology != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL || !target.TargetAvailable) return false;
-        var name = new DISPLAYCONFIG_TARGET_DEVICE_NAME
+        var name = TargetName(target);
+        return DisplayConfigGetDeviceInfo(ref name) == 0 && (name.Flags & 4) != 0 &&
+            (name.EdidManufactureId == 0x56b7 || name.EdidManufactureId == 0xb756) &&
+            name.EdidProductCodeId == 0x1000 + slot;
+    }
+
+    private static DISPLAYCONFIG_TARGET_DEVICE_NAME TargetName(DISPLAYCONFIG_PATH_TARGET_INFO target)
+    {
+        return new DISPLAYCONFIG_TARGET_DEVICE_NAME
         {
             Type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
             Size = (uint)Marshal.SizeOf(typeof(DISPLAYCONFIG_TARGET_DEVICE_NAME)),
             AdapterId = target.AdapterId,
             Id = target.Id
         };
-        return DisplayConfigGetDeviceInfo(ref name) == 0 && (name.Flags & 4) != 0 &&
-            (name.EdidManufactureId == 0x56b7 || name.EdidManufactureId == 0xb756) &&
-            name.EdidProductCodeId == 0x1000 + slot;
     }
 
-    private static bool IsolateVirtualDisplays(uint slot)
+    private static bool IsolateVirtualDisplays(Predicate<DISPLAYCONFIG_PATH_TARGET_INFO> isTarget)
     {
         DISPLAYCONFIG_PATH_INFO[] paths;
         DISPLAYCONFIG_MODE_INFO[] modes;
@@ -309,7 +313,7 @@ public static class RemoteVirtualDisplay
         var virtualPaths = new List<DISPLAYCONFIG_PATH_INFO>();
         for (int i = 0; i < paths.Length; i++)
         {
-            if (IsRequestedVirtualTarget(paths[i].TargetInfo, slot))
+            if (isTarget(paths[i].TargetInfo))
             {
                 var p = paths[i];
                 p.Flags |= DISPLAYCONFIG_PATH_ACTIVE;
@@ -322,17 +326,22 @@ public static class RemoteVirtualDisplay
             }
         }
         if (virtualPaths.Count == 0) return false;
-        if (SetDisplayConfig(1, virtualPaths.ToArray(), (uint)modes.Length, modes,
+        // Choose fresh modes for the single remaining display. The queried modes belong to
+        // the previous multi-monitor layout and can refer to an incompatible desktop position.
+        var path = virtualPaths[0];
+        path.SourceInfo.ModeInfoIdx = uint.MaxValue;
+        path.TargetInfo.ModeInfoIdx = uint.MaxValue;
+        if (SetDisplayConfig(1, new[] { path }, 0, null,
             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) != 0) return false;
-        return IsOnlyVirtualOutput(slot);
+        return IsOnlyVirtualOutput(isTarget);
     }
 
-    private static bool IsOnlyVirtualOutput(uint slot)
+    private static bool IsOnlyVirtualOutput(Predicate<DISPLAYCONFIG_PATH_TARGET_INFO> isTarget)
     {
         DISPLAYCONFIG_PATH_INFO[] paths;
         DISPLAYCONFIG_MODE_INFO[] modes;
         return ReadTopology(QDC_ONLY_ACTIVE_PATHS, out paths, out modes) && paths.Length == 1 &&
-            IsRequestedVirtualTarget(paths[0].TargetInfo, slot);
+            isTarget(paths[0].TargetInfo);
     }
 
     private static bool RestoreTopology(DISPLAYCONFIG_PATH_INFO[] paths, DISPLAYCONFIG_MODE_INFO[] modes)
@@ -416,7 +425,8 @@ public static class RemoteVirtualDisplay
                 {
                     case "query":
                         ok = QueryDriver(handle, out query);
-                        bool isolated = superTakeover && takeoverSlot.HasValue && IsOnlyVirtualOutput(takeoverSlot.Value);
+                        bool isolated = superTakeover && takeoverSlot.HasValue &&
+                            IsOnlyVirtualOutput(target => IsRequestedVirtualTarget(target, takeoverSlot.Value));
                         Console.WriteLine("{\"ok\":" + (ok ? "true" : "false") + ",\"state\":" + FormatState(ok, query, isolated) + "}");
                         break;
                     case "create":
@@ -478,7 +488,7 @@ public static class RemoteVirtualDisplay
                                     for (int attempt = 0; attempt < 7 && !superTakeover; attempt++)
                                     {
                                         Thread.Sleep(150);
-                                        superTakeover = IsolateVirtualDisplays(slot);
+                                        superTakeover = IsolateVirtualDisplays(target => IsRequestedVirtualTarget(target, slot));
                                     }
                                     ok = superTakeover;
                                     if (!ok && RestoreTopology(savedPaths, savedModes))

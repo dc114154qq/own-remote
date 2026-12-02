@@ -1000,11 +1000,7 @@ async function beginPrivacyChange(session, enabled, remotely) {
     if (enabled) {
       const state = await queryVirtualDisplayState();
       if (!owns()) return null;
-      if (!state.driverInstalled) {
-        disablePrivacyScreen();
-        return privacyState(false, 'driver');
-      }
-      const slot = nextFreeVirtualSlot(state);
+      const slot = state.driverInstalled ? nextFreeVirtualSlot(state) : 0;
       if (slot < 0) {
         disablePrivacyScreen();
         return privacyState(false, 'busy');
@@ -1028,14 +1024,14 @@ async function beginPrivacyChange(session, enabled, remotely) {
       const scale = Math.min(1, 3840 / Math.max(w, h), Math.sqrt(3840 * 2160 / (w * h)));
       const width = Math.max(640, Math.floor(w * scale / 2) * 2);
       const height = Math.max(480, Math.floor(h * scale / 2) * 2);
-      const guardian = openVirtualDisplayGuardian(inputHelperPath());
+      const guardian = openVirtualDisplayGuardian(inputHelperPath(), !state.driverInstalled);
       owner.guardian = guardian;
       owner.slot = slot;
       const connection = await guardian.query();
       if (!owns()) return null;
       if (!connection?.ok) {
         disablePrivacyScreen();
-        return privacyState(false, 'driver-access');
+        return privacyState(false, connection?.error === 'driver' ? 'driver' : 'driver-access');
       }
       void guardian.closed.then(() => privacyTopologyFailed(owner));
       const result = await guardian.superEnter(slot, width, height, 60, true);
@@ -1044,7 +1040,7 @@ async function beginPrivacyChange(session, enabled, remotely) {
         // A verified rejection before physical outputs change can leave the original route running.
         if (result?.ok === false && findDisplay(owner.previousDisplay)) {
           disablePrivacyScreen();
-          return privacyState(false, 'topology');
+          return privacyState(false, result.error === 'busy' ? 'busy' : 'topology');
         }
         throw Error('无法确认物理屏已关闭。');
       }
@@ -3478,6 +3474,8 @@ function bindIpc() {
     return true;
   });
   handle('remote:virtual-display-state', () => queryVirtualDisplayState());
+  handleSetting('remote:download-privacy-driver', () =>
+    shell.openExternal('https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe'));
   handleSetting('remote:virtual-display-create', (spec) => createHostVirtualDisplay(spec));
   handleSetting('remote:virtual-display-remove', (slot) => {
     if (privacyScreen) throw Error('请先关闭防窥屏。');

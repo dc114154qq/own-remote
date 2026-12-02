@@ -84,7 +84,7 @@ if (fs.existsSync(path.join(__dirname, 'install-service.ps1'))) {
 }
 for (const csFile of [
   'RemoteInput.cs', 'RemoteAppLaunch.cs', 'RemoteDisplayModes.cs', 'RemoteOutputMute.cs',
-  'RemoteVirtualDisplay.cs', 'RemoteGamepad.cs', 'RemoteDiskMount.cs', 'RemoteServiceHost.cs', 'WindowsSignIn.cs',
+  'RemoteVirtualDisplay.cs', 'RemotePrivacyDisplay.cs', 'RemoteGamepad.cs', 'RemoteDiskMount.cs', 'RemoteServiceHost.cs', 'WindowsSignIn.cs',
   'RemoteCli.cs', 'RemoteCliBridge.cs'
 ]) {
   const full = path.join(packageDirectory, 'app', csFile);

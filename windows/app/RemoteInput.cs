@@ -714,6 +714,11 @@ internal static class RemoteInput
             Environment.ExitCode = RemoteVirtualDisplay.RunProbe();
             return;
         }
+        if (args.Length == 1 && args[0] == "--privacy-display")
+        {
+            Environment.ExitCode = RemoteVirtualDisplay.RunPrivacyDisplayGuardian();
+            return;
+        }
         if (args.Length == 1 && args[0] == "--virtual-display")
         {
             Environment.ExitCode = RemoteVirtualDisplay.RunGuardian();

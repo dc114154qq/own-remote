@@ -48,7 +48,7 @@ function probeVirtualDisplayDriver(helperPath) {
   });
 }
 
-function openVirtualDisplayGuardian(helperPath) {
+function openVirtualDisplayGuardian(helperPath, privacy = false) {
   if (process.env.UU_QA_DIR) {
     const monitors = new Map();
     let superTakeover = false;
@@ -79,7 +79,7 @@ function openVirtualDisplayGuardian(helperPath) {
     };
   }
 
-  const child = spawn(helperPath, ['--virtual-display'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: true });
+  const child = spawn(helperPath, [privacy ? '--privacy-display' : '--virtual-display'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: true });
   let stopped = false;
   let buffer = '';
   let queue = Promise.resolve();

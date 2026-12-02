@@ -13,6 +13,7 @@
 
 #include "frame-pacer.h"
 #include "hdr-to-sdr.h"
+#include "yuv-readback.h"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fcntl.h>
+#include <io.h>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -50,6 +53,7 @@ struct Options {
     int monitorX = 0;
     int monitorY = 0;
     unsigned maxFps = 60;
+    bool readback = false;
 };
 
 template <typename T>
@@ -60,6 +64,10 @@ bool parseNumber(std::string_view value, T& destination) {
 
 bool parseOptions(int argc, char** argv, Options& options) {
     unsigned supplied = 0;
+    if (argc == 10 && std::string_view(argv[9]) == "--readback") {
+        options.readback = true;
+        --argc;
+    }
     if (argc != 9) return false;
     for (int index = 1; index < argc; index += 2) {
         std::string_view flag(argv[index]);
@@ -395,7 +403,7 @@ public:
                     check_hresult(HRESULT_FROM_WIN32(GetLastError()));
                     throw CaptureError{"wait"};
             }
-            if (lastSlot_ < slots_.size() && std::chrono::steady_clock::now() - lastPublishedAt_ >= IdleFrameInterval) {
+            if (sequence_ > 0 && std::chrono::steady_clock::now() - lastPublishedAt_ >= IdleFrameInterval) {
                 publishIdleFrame();
             }
         }
@@ -425,6 +433,11 @@ public:
     }
 
     void acknowledge(size_t slot, int64_t sequence) {
+        if (options_.readback) {
+            auto expected = sequence;
+            if (slot == 0) pendingReadback_.compare_exchange_strong(expected, 0);
+            return;
+        }
         if (slot >= slots_.size() || sequence <= 0) return;
         std::lock_guard<std::mutex> lock(slotLock_);
         if (slots_[slot].sequence == sequence) slots_[slot].sequence = 0;
@@ -467,7 +480,20 @@ private:
             hdrToSdr_.initialize(device_.get(), static_cast<UINT>(size_.Width), static_cast<UINT>(size_.Height),
                                 monitorSdrWhiteScale(monitor));
         }
-        for (auto& slot : slots_) initializeSlot(slot);
+        if (options_.readback) {
+            if (size_.Width % 2 || size_.Height % 2) throw CaptureError{"readback-size"};
+            readback_.initialize(device_.get(), size_.Width, size_.Height);
+            if (hdrDisplay_) {
+                D3D11_TEXTURE2D_DESC texture{};
+                texture.Width = size_.Width;
+                texture.Height = size_.Height;
+                texture.MipLevels = texture.ArraySize = texture.SampleDesc.Count = 1;
+                texture.Format = TextureFormat;
+                texture.BindFlags = D3D11_BIND_RENDER_TARGET;
+                check_hresult(device_->CreateTexture2D(&texture, nullptr, toneMapped_.put()));
+                check_hresult(device_->CreateRenderTargetView(toneMapped_.get(), nullptr, toneMappedView_.put()));
+            }
+        } else for (auto& slot : slots_) initializeSlot(slot);
 
         com_ptr<::IInspectable> inspectable;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(device_.as<IDXGIDevice>().get(), inspectable.put()));
@@ -509,7 +535,10 @@ private:
         // A stationary screen can produce no capture frames while the cursor still moves.
         MONITORINFO monitorInfo{};
         monitorInfo.cbSize = sizeof(monitorInfo);
-        if (!GetMonitorInfoW(monitor_, &monitorInfo) || !EqualRect(&monitorInfo.rcMonitor, &bounds_)) {
+        if (!GetMonitorInfoW(monitor_, &monitorInfo)) throw CaptureError{"display-removed"};
+        const RECT& currentBounds = monitorInfo.rcMonitor;
+        if (currentBounds.right - currentBounds.left != bounds_.right - bounds_.left ||
+            currentBounds.bottom - currentBounds.top != bounds_.bottom - bounds_.top) {
             throw CaptureError{"display-resized"};
         }
         CURSORINFO cursor{};
@@ -567,7 +596,7 @@ private:
                 lastCustomPolls_ = 0;
             }
         }
-        if (!PtInRect(&bounds_, cursor.ptScreenPos)) {
+        if (!PtInRect(&currentBounds, cursor.ptScreenPos)) {
             char offscreen[200]{};
             if (!bitmapId.empty()) {
                 snprintf(offscreen, sizeof(offscreen),
@@ -581,10 +610,10 @@ private:
             if (!emit(offscreen)) stop();
             return;
         }
-        const LONG rangeX = std::max(1L, bounds_.right - bounds_.left - 1);
-        const LONG rangeY = std::max(1L, bounds_.bottom - bounds_.top - 1);
-        const double x = static_cast<double>(cursor.ptScreenPos.x - bounds_.left) / rangeX;
-        const double y = static_cast<double>(cursor.ptScreenPos.y - bounds_.top) / rangeY;
+        const LONG rangeX = std::max(1L, currentBounds.right - currentBounds.left - 1);
+        const LONG rangeY = std::max(1L, currentBounds.bottom - currentBounds.top - 1);
+        const double x = static_cast<double>(cursor.ptScreenPos.x - currentBounds.left) / rangeX;
+        const double y = static_cast<double>(cursor.ptScreenPos.y - currentBounds.top) / rangeY;
         char message[200]{};
         if (!bitmapId.empty()) {
             snprintf(message, sizeof(message),
@@ -662,6 +691,7 @@ private:
             latest = std::move(next);
         }
         if (!latest) return;
+        if (options_.readback && pendingReadback_.load() != 0) return;
         auto size = latest.ContentSize();
         if (size.Width != size_.Width || size.Height != size_.Height) throw CaptureError{"display-resized"};
         const int64_t timestampUs = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -678,7 +708,9 @@ private:
         const DXGI_FORMAT expectedFormat = hdrDisplay_ ? HdrToSdr::InputFormat : TextureFormat;
         if (description.Width != static_cast<UINT>(size_.Width) || description.Height != static_cast<UINT>(size_.Height) ||
             description.Format != expectedFormat) throw CaptureError{"capture-format"};
-        if (publishFrame(source.get(), timestampUs, true)) framePacer_.published(timestampUs, fps);
+        const bool published = options_.readback ? publishReadback(source.get(), timestampUs) :
+            publishFrame(source.get(), timestampUs, true);
+        if (published) framePacer_.published(timestampUs, fps);
     }
 
     void publishIdleFrame() {
@@ -688,7 +720,30 @@ private:
         const auto remainder = counter.QuadPart % frequency.QuadPart;
         const auto timestampUs = seconds * 1'000'000 + remainder * 1'000'000 / frequency.QuadPart;
         if (timestampUs <= lastTimestampUs_ || timestampUs > MaxJsInteger) return;
-        publishFrame(slots_[lastSlot_].texture.get(), timestampUs, false);
+        if (options_.readback) publishReadback(nullptr, timestampUs);
+        else publishFrame(slots_[lastSlot_].texture.get(), timestampUs, false);
+    }
+
+    bool publishReadback(ID3D11Texture2D* source, int64_t timestampUs) {
+        if (pendingReadback_.load() != 0) return false;
+        if (source) {
+            if (hdrDisplay_) {
+                hdrToSdr_.convert(context_.get(), source, toneMappedView_.get());
+                source = toneMapped_.get();
+            }
+            readback_.copy(context_.get(), source);
+        }
+        if (++sequence_ > MaxJsInteger) throw CaptureError{"sequence-overflow"};
+        pendingReadback_.store(sequence_);
+        lastTimestampUs_ = timestampUs;
+        lastPublishedAt_ = std::chrono::steady_clock::now();
+        char message[176]{};
+        snprintf(message, sizeof(message), "{\"type\":\"readback\",\"sequence\":%lld,\"timestampUs\":%lld}\n",
+                 static_cast<long long>(sequence_), static_cast<long long>(timestampUs));
+        const auto& pixels = readback_.pixels();
+        if (emit(message, pixels.data(), pixels.size())) return true;
+        stop();
+        return false;
     }
 
     bool publishFrame(ID3D11Texture2D* source, int64_t timestampUs, bool fresh) {
@@ -733,10 +788,10 @@ private:
         return false;
     }
 
-    static bool emit(const char* message) {
+    static bool emit(const char* message, const uint8_t* data = nullptr, size_t bytes = 0) {
         static std::mutex output;
         std::lock_guard<std::mutex> lock(output);
-        return fputs(message, stdout) >= 0 && fflush(stdout) == 0;
+        return fputs(message, stdout) >= 0 && (!bytes || fwrite(data, 1, bytes, stdout) == bytes) && fflush(stdout) == 0;
     }
 
     Options options_;
@@ -747,6 +802,10 @@ private:
     Handle gpuDone_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::array<Slot, FrameSlots> slots_;
     std::mutex slotLock_;
+    std::atomic<int64_t> pendingReadback_{0};
+    YuvReadback readback_;
+    com_ptr<ID3D11Texture2D> toneMapped_;
+    com_ptr<ID3D11RenderTargetView> toneMappedView_;
     struct CursorShape {
         HCURSOR handle = nullptr;
         const char* name = nullptr;
@@ -861,6 +920,7 @@ int main(int argc, char** argv) {
         fault("arguments");
         return 2;
     }
+    if (options.readback && _setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
         !AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         fault("dpi-awareness");

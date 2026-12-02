@@ -5,7 +5,7 @@ if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use the MSVC x64 toolchain with Windows SDK 10.0.26100.0.")
 endif()
 
-add_executable(uu-native-capture main.cpp hdr-to-sdr.cpp)
+add_executable(uu-native-capture main.cpp hdr-to-sdr.cpp yuv-readback.cpp)
 target_compile_features(uu-native-capture PRIVATE cxx_std_17)
 target_compile_definitions(uu-native-capture PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(uu-native-capture PRIVATE /W4 /EHsc)
@@ -32,3 +32,14 @@ if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)
   target_include_directories(capture-hdr-to-sdr-test PRIVATE
     "${WINDOWS_SDK_ROOT}/Include/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/cppwinrt")
 endif()
+
+find_program(FXC_EXECUTABLE fxc.exe HINTS "${WINDOWS_SDK_ROOT}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64" REQUIRED)
+set(YUV_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/yuv-readback.hlsl")
+set(YUV_VERTEX "${CMAKE_CURRENT_BINARY_DIR}/yuv-readback-vertex.h")
+set(YUV_PIXEL "${CMAKE_CURRENT_BINARY_DIR}/yuv-readback-pixel.h")
+add_custom_command(OUTPUT "${YUV_VERTEX}" "${YUV_PIXEL}"
+  COMMAND "${FXC_EXECUTABLE}" /nologo /T vs_4_0 /E Position /Fh "${YUV_VERTEX}" /Vn YuvVertexShader "${YUV_SHADER}"
+  COMMAND "${FXC_EXECUTABLE}" /nologo /T ps_4_0 /E Convert /Fh "${YUV_PIXEL}" /Vn YuvPixelShader "${YUV_SHADER}"
+  DEPENDS "${YUV_SHADER}" VERBATIM)
+target_sources(uu-native-capture PRIVATE "${YUV_VERTEX}" "${YUV_PIXEL}")
+target_include_directories(uu-native-capture PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

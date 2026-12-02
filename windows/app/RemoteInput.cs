@@ -719,6 +719,16 @@ internal static class RemoteInput
             Environment.ExitCode = RemoteVirtualDisplay.RunPrivacyDisplayGuardian();
             return;
         }
+        if (args.Length == 1 && args[0] == "--privacy-display-bridge")
+        {
+            Environment.ExitCode = RemoteVirtualDisplay.RunPrivacyDisplayBridge();
+            return;
+        }
+        if (args.Length == 4 && args[0] == "--privacy-display-elevated")
+        {
+            Environment.ExitCode = RemoteVirtualDisplay.RunElevatedPrivacyDisplay(args[1], args[2], args[3]);
+            return;
+        }
         if (args.Length == 1 && args[0] == "--virtual-display")
         {
             Environment.ExitCode = RemoteVirtualDisplay.RunGuardian();

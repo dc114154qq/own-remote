@@ -306,6 +306,18 @@ open class MainActivity : Activity() {
     private var sessionUsesWirelessDisplay = false
     private var centerCursorAfterDisplaySwitch = false
     private var privacyEnabled = false
+    private var privacyPendingMessage: String? = null
+    private val privacyTimeout = Runnable {
+        clearPrivacyPending()
+        if (inSession) showBanner("未收到防窥切换确认")
+    }
+
+    private fun clearPrivacyPending() {
+        main.removeCallbacks(privacyTimeout)
+        val message = privacyPendingMessage ?: return
+        privacyPendingMessage = null
+        if (::transferView.isInitialized && transferView.text.toString() == message) showTransferStatus("")
+    }
     private var gameOverlayVisible = false
     private var virtualGamepadVisible = false
     private var fullKeyboardVisible = false
@@ -2464,8 +2476,14 @@ open class MainActivity : Activity() {
             showBanner("防窥屏需要操控权限")
             return
         }
+        if (privacyPendingMessage != null) return
         val next = !privacyEnabled
-        if (active.setPrivacy(next)) showBanner(if (next) "正在开启电脑防窥屏" else "正在关闭电脑防窥屏")
+        if (active.setPrivacy(next)) {
+            val message = if (next) "正在开启电脑防窥屏" else "正在关闭电脑防窥屏"
+            privacyPendingMessage = message
+            showBanner(message)
+            main.postDelayed(privacyTimeout, 35_000)
+        } else showBanner("防窥切换未发送，请检查连接")
     }
 
     private fun powerDialog() {
@@ -4504,15 +4522,18 @@ open class MainActivity : Activity() {
     }
 
     private fun privacyStateReceived(enabled: Boolean, failed: Boolean, error: String) {
+        clearPrivacyPending()
         privacyEnabled = enabled
         privacyButton.text = if (enabled) "关防窥" else "防窥"
         syncDrawerTileStyles()
         if (failed) showBanner(when (error) {
-            "driver" -> "请在被控电脑打开「设置 → 网络 → 下载防窥驱动」并安装"
-            "driver-access" -> "请确认被控电脑已安装 Parsec 虚拟显示驱动，然后重新启动 Own Remote"
+            "driver" -> "请先在被控电脑安装 UU 远程正式版"
+            "driver-access" -> "请在被控电脑打开「设置 → 网络 → 授权防窥驱动」"
+            "driver-mode" -> "UU 虚拟显示驱动未能创建防窥屏"
             "permission" -> "请在被控电脑设置中允许远程虚拟屏操作"
             "busy" -> "被控电脑显示器正在切换或被占用"
             "topology" -> "Windows 无法将画面切换到虚拟屏"
+            "capture" -> "防窥切换未完成，已在原连接恢复本机画面"
             "shortcut" -> "被控电脑的防窥恢复快捷键已被占用"
             else -> "被控电脑未能切换防窥屏"
         })
@@ -4642,6 +4663,7 @@ open class MainActivity : Activity() {
             mouseButtons.reset()
             remoteClipboard = null
             remoteDisplays = emptyList()
+            clearPrivacyPending()
             privacyEnabled = false
             toolbarExpanded = false
             toolbarPanel.visibility = View.GONE
@@ -4873,7 +4895,7 @@ open class MainActivity : Activity() {
 
     private fun requestQuality(quality: VideoQuality): Boolean {
         if (!canRequestQuality()) return false
-        val sent = attempt?.setVideoQuality(quality) == true
+        val sent = attempt?.setVideoQuality(quality, privacyChanging = privacyPendingMessage != null) == true
         if (!sent) {
             qualityFeedback = "连接尚未就绪"
         } else {

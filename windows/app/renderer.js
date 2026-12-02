@@ -322,7 +322,7 @@ function syncHostCursor(call) {
     call.channel?.readyState === 'open' && call.hostCursorChannel?.readyState === 'open';
   if (enabled) call.hostCursor.start(call.displayId);
   else call.hostCursor.stop();
-  if (call.startupNativeTrack && call.descriptionApplied && call.cursorNegotiated && routeAllowed(call) &&
+  if (!call.privacyChanging && !call.privacyActive && call.startupNativeTrack && call.descriptionApplied && call.cursorNegotiated && routeAllowed(call) &&
       call.channel?.readyState === 'open' && call.hostCursorChannel?.readyState === 'open' &&
       !call.qualityApplying && !call.switchingDisplay &&
       !call.changingVirtualTopology && !call.inputRestartPending && !call.restartInProgress) {
@@ -406,9 +406,9 @@ function setupHostCursor(call) {
   };
 }
 
-async function openHostNativeCapture(call, display) {
+async function openHostNativeCapture(call, display, started) {
   if (typeof api.startNativeCapture !== 'function') return;
-  const native = await api.startNativeCapture(call.id, display).catch(() => null);
+  const native = started === undefined ? await api.startNativeCapture(call.id, display).catch(() => null) : started;
   if (!native) return;
   const { token, size, displayColor } = native;
   const track = $('native-capture-track').srcObject?.getVideoTracks()[0];
@@ -728,11 +728,14 @@ async function setHostPreview(call, target, request, slotIndex = 0) {
 }
 
 const privacyErrors = {
-  driver: '请在被控电脑打开「设置 → 网络 → 下载防窥驱动」并安装。',
-  'driver-access': '请确认被控电脑已安装 Parsec 官方虚拟显示驱动，然后重新启动 Own Remote。',
+  driver: '请先在被控电脑安装 UU 远程正式版，它会安装防窥所需的虚拟显示驱动。',
+  'driver-access': '请在被控电脑打开「设置 → 网络 → 授权防窥驱动」。',
+  'driver-cancelled': '已取消防窥驱动授权。',
+  'driver-mode': 'UU 虚拟显示驱动未能创建防窥屏。',
   permission: '请在被控电脑设置中允许远程虚拟屏操作，并使用已配对的设备。',
   busy: '显示器正在切换或被占用，请结束其他虚拟屏或分辨率操作后重试。',
   topology: 'Windows 无法将画面切换到虚拟屏。',
+  capture: '防窥切换未完成，已在原连接恢复本机画面。',
   shortcut: '被控电脑的防窥恢复快捷键已被占用。'
 };
 
@@ -745,7 +748,11 @@ function showPrivacyState(call, { enabled, failed, error }) {
   }
   $('toggle-privacy').textContent = call.privacyActive ? '关闭防窥屏' : '开启防窥屏';
   if (failed) notice(Object.hasOwn(privacyErrors, error) ? privacyErrors[error] : '被控电脑未能切换防窥屏。');
-  if (call.role === 'controller') refreshPreview(call);
+  if (call.role === 'controller') {
+    clearTimeout(call.privacyRequest);
+    call.privacyRequest = undefined;
+    refreshPreview(call);
+  }
   else sendData(call, { type: 'privacy-state', enabled: call.privacyActive, failed, error });
 }
 
@@ -767,16 +774,29 @@ async function setHostPrivacy(call, enabled, remotely = false) {
       }
       stopHostAnnotation(call, true);
     }
-    const route = await api.privacy(call.id, enabled, remotely);
-    if (current !== call || !route) return;
-    const state = route.display
-      ? await api.finishPrivacy(call.id, (await switchHostDisplay(call, route.display, true)) === true)
-      : route;
-    if (current === call && state) showPrivacyState(call, state);
+    const useNative = call.cursorNegotiated && call.hostCursorChannel?.readyState === 'open';
+    let state = await api.privacy(call.id, enabled, remotely, useNative);
+    // Main verifies that the virtual output is active before requesting the new capture.
+    for (let attempt = 0; attempt < 2 && current === call && state?.display; attempt++) {
+      let switched = await switchHostDisplay(call, state.display, true, state.native);
+      if (!switched && state.native !== null && current === call) {
+        await api.abandonCapture(call.id, state.display).catch(() => {});
+        switched = await switchHostDisplay(call, state.display, true, null);
+      }
+      if (current !== call) return;
+      state = await api.finishPrivacy(call.id, switched === true, useNative);
+    }
+    if (current === call && state && !state.display) showPrivacyState(call, state);
   } catch {
     if (current === call) void api.close(call.id).catch(() => {});
   } finally {
     call.privacyChanging = call.changingVirtualTopology = false;
+    if (current === call && !call.privacyActive && call.cursorNegotiated && !call.nativeCapture && call.videoSender?.track?.readyState === 'live') {
+      call.startupNativeTrack = call.videoSender.track;
+    }
+    const queuedQuality = call.privacyQuality;
+    call.privacyQuality = undefined;
+    if (queuedQuality && current === call) void applyHostQuality(call, queuedQuality);
     if (current === call && call.nativeCapture?.failed) void restoreHostVideo(call);
     else if (current === call && call.videoSender?.track?.readyState === 'ended') void api.close(call.id).catch(() => {});
     else syncHostCursor(call);
@@ -784,7 +804,7 @@ async function setHostPrivacy(call, enabled, remotely = false) {
   }
 }
 
-async function switchHostDisplay(call, targetId, privacySwitch = false) {
+async function switchHostDisplay(call, targetId, privacySwitch = false, startedNative) {
   const result = (ok) => {
     if (!privacySwitch) sendData(call, { type: 'display-switch-result', display: targetId, ok });
     return ok;
@@ -806,21 +826,44 @@ async function switchHostDisplay(call, targetId, privacySwitch = false) {
   const desktopRevision = call.desktopRevision;
   const currentDesktop = () => current === call && !call.hostSecureDesktop && desktopRevision === call.desktopRevision;
   let replacement;
+  let native;
   let committed = false;
   try {
     if (!previous || call.qualityApplying) throw Error('请稍后重试。');
-    if (call.permissions.includes('input')) await api.input(call.id, { type: 'release' });
+    if (privacySwitch) {
+      // Main already released input before changing the Windows display topology.
+      await closeHostNativeCapture(call);
+      if (currentDesktop() && call.cursorNegotiated && call.hostCursorChannel?.readyState === 'open') {
+        native = await openHostNativeCapture(call, targetId, startedNative);
+        if (native?.failed || native?.track.readyState === 'ended') {
+          await closeHostNativeCapture(call);
+          await api.abandonCapture(call.id, targetId).catch(() => {});
+          native = undefined;
+        }
+      }
+    } else if (call.permissions.includes('input')) await api.input(call.id, { type: 'release' });
     if (!currentDesktop()) return;
-    const stream = await acquireCapture(call, false, targetId);
-    replacement = stream.getVideoTracks()[0];
-    for (const track of stream.getTracks()) if (track !== replacement) track.stop();
+    if (native) replacement = native.track;
+    else {
+      const stream = await acquireCapture(call, false, targetId);
+      replacement = stream.getVideoTracks()[0];
+      for (const track of stream.getTracks()) if (track !== replacement) track.stop();
+    }
     if (!currentDesktop()) {
       return;
     }
     if (!replacement || replacement.readyState !== 'live') throw Error('新显示器未提供画面。');
-    await waitForCaptureFrame(call, replacement);
+    if (!native) await waitForCaptureFrame(call, replacement, privacySwitch ? 5000 : 2500);
     if (!currentDesktop()) return;
     replacement.contentHint = 'motion';
+    if (privacySwitch) {
+      // Windows may pause capture for several seconds during a topology change.
+      // Keep the requested resolution while WebRTC rebuilds its bitrate estimate.
+      call.privacyResolutionHoldUntil = performance.now() + 8000;
+      call.autoResolutionCeiling = undefined;
+      await setHostEncoding(call, call.lastQuality || autoQuality, replacement).catch(() => {});
+      if (!currentDesktop()) return;
+    }
     await call.videoSender.replaceTrack(replacement);
     if (!currentDesktop()) return;
     const conflictingPreview = (call.previewSlots || []).find((slot) => slot.displayId === targetId);
@@ -834,18 +877,28 @@ async function switchHostDisplay(call, targetId, privacySwitch = false) {
     call.local?.addTrack(replacement);
     call.local?.removeTrack(previous);
     call.displayId = info.current;
-    await closeHostNativeCapture(call);
+    if (!native) await closeHostNativeCapture(call);
     previous.stop();
     watchHostVideoTrack(call, replacement);
     const mids = advertisedPreviewMids(call);
     sendData(call, { type: 'displays', current: info.current, displays: info.displays, switchResult: true,
       previewMid: mids[0], ...(mids.length ? { previewMids: mids } : {}) });
-    if (call.cursorNegotiated) call.startupNativeTrack = replacement;
+    call.startupNativeTrack = call.cursorNegotiated && !privacySwitch ? replacement : undefined;
+    call.autoResolutionCeiling = undefined;
+    call.automaticSlowFrames = undefined;
+    call.hostVideoSnapshot = undefined;
+    call.displayQualitySettlingUntil = performance.now() + 5000;
     result(true);
     await setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
     return true;
   } catch (error) {
     if (!currentDesktop()) return;
+    if (privacySwitch) {
+      if (!committed && replacement && call.videoSender?.track === replacement && previous?.readyState === 'live') {
+        await call.videoSender.replaceTrack(previous).catch(() => {});
+      }
+      return false;
+    }
     if (!committed && replacement && call.videoSender?.track === replacement) {
       try {
         if (previous?.readyState !== 'live') throw Error('原显示器已断开。');
@@ -867,6 +920,7 @@ async function switchHostDisplay(call, targetId, privacySwitch = false) {
   } finally {
     // Failed switches can keep using the previous cursorless video track.
     if (!committed) {
+      if (native && call.nativeCapture === native) await closeHostNativeCapture(call);
       replacement?.stop();
       void api.abandonCapture(call.id, targetId).catch(() => {});
     }
@@ -2357,11 +2411,11 @@ function preferHardwareVideoCodecs(transceiver, direction, { chroma444 = false, 
   try { transceiver.setCodecPreferences(ordered); } catch { /* Browser will fall back to default codec list. */ }
 }
 
-async function setHostEncoding(call, quality) {
+async function setHostEncoding(call, quality, track = call.videoSender?.track) {
   const automatic = usesAutoQuality(quality);
   const sender = call.videoSender;
-  const capture = call.nativeCapture?.track === sender?.track ? call.nativeCapture : undefined;
-  const settings = capture?.size ?? sender?.track?.getSettings();
+  const capture = call.nativeCapture?.track === track ? call.nativeCapture : undefined;
+  const settings = capture?.size ?? track?.getSettings();
   const parameters = sender?.getParameters();
   const encoding = parameters?.encodings?.[0];
   if (!encoding || ((quality.width || quality.preset) && (!settings?.width || !settings?.height))) return false;
@@ -2387,13 +2441,14 @@ async function setHostEncoding(call, quality) {
     maxFramerate,
     maxBitrate
   };
-  const degradationPreference = (quality.chroma444 || quality.hdr)
+  const holdingResolution = call.privacyResolutionHoldUntil && performance.now() < call.privacyResolutionHoldUntil;
+  const degradationPreference = (quality.chroma444 || quality.hdr || holdingResolution)
     ? 'maintain-resolution'
     : (automatic || quality.height === 720 || (quality.bitrateKbps > 0 && quality.bitrateKbps <= 4000))
       ? 'maintain-framerate'
       : 'balanced';
   const contentHint = (quality.chroma444 || quality.hdr) ? 'detail' : 'motion';
-  if (sender.track && sender.track.contentHint !== contentHint) sender.track.contentHint = contentHint;
+  if (track && track.contentHint !== contentHint) track.contentHint = contentHint;
   const transceiver = call.rtc.getTransceivers().find((t) => t.sender === sender);
   if (transceiver && (quality.chroma444 || quality.hdr)) preferHardwareVideoCodecs(transceiver, 'send', quality);
   if (parameters.degradationPreference !== degradationPreference ||
@@ -2411,7 +2466,7 @@ async function setHostEncoding(call, quality) {
 async function applyAutomaticFrameBudget(call, track, outbound, packet, now) {
   if (!usesAutoQuality(call.lastQuality) || call.qualityApplying || call.promotingNativeCapture ||
       call.restartInProgress || call.inputRestartPending || call.privacyChanging ||
-      !routeAllowed(call) || !outbound || !packet) {
+      now < (call.displayQualitySettlingUntil || 0) || !routeAllowed(call) || !outbound || !packet) {
     call.automaticSlowFrames = undefined;
     return;
   }
@@ -2463,9 +2518,17 @@ async function applyHostQuality(call, event) {
   const quality = verifiedQuality(event);
   const request = event.request;
   const now = performance.now();
-  if (!quality || !call.permissions.includes('view') || call.qualityApplying || call.switchingDisplay || call.promotingNativeCapture ||
-      call.inputRestartPending || call.restartInProgress || now - (call.qualityAppliedAt ?? -Infinity) < 500 ||
+  if (!quality || !call.permissions.includes('view') ||
       (request !== undefined && (typeof request !== 'string' || request.length !== 22 || !qualityId.test(request)))) return;
+  if (call.privacyChanging) {
+    call.privacyQuality = event;
+    return;
+  }
+  if (call.qualityApplying || call.switchingDisplay || call.promotingNativeCapture ||
+      call.inputRestartPending || call.restartInProgress || now - (call.qualityAppliedAt ?? -Infinity) < 500) {
+    if (request !== undefined) sendData(call, { type: 'quality-result', ...quality, ok: false, request });
+    return;
+  }
   const generation = call.restartCount;
   call.qualityApplying = true;
   call.qualityAppliedAt = now;
@@ -2610,7 +2673,7 @@ function requestControllerQuality(call, quality, manual) {
     if (current !== call || !state.requests.cancel()) return;
     state.restoreAt = performance.now() + 550;
     showQualityState(call, '被控端未确认画质');
-  }, qualityAckTimeoutMillis);
+  }, call.privacyRequest ? 35_000 : qualityAckTimeoutMillis);
   return true;
 }
 
@@ -3898,7 +3961,11 @@ async function showPath(call) {
       call.hostVideoSnapshot = snapshot;
       showHostVideo(describeHostVideo(packet));
       const now = performance.now();
-      void applyAutomaticFrameBudget(call, track, snapshot.outbound, packet, now);
+      if (call.privacyResolutionHoldUntil && now >= call.privacyResolutionHoldUntil &&
+          !call.privacyChanging && !call.qualityApplying && !call.promotingNativeCapture) {
+        call.privacyResolutionHoldUntil = undefined;
+        void setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
+      } else void applyAutomaticFrameBudget(call, track, snapshot.outbound, packet, now);
       if (packet && call.channel.bufferedAmount === 0 && now - (call.lastHostVideoStatsAt ?? -Infinity) >= 1000 &&
           sendData(call, packet)) {
         call.lastHostVideoStatsAt = now;
@@ -4092,6 +4159,7 @@ function destroyCall(id, message) {
 }
 
 function disposeCall(call) {
+  clearTimeout(call.privacyRequest);
   call.cursorOverlay?.close();
   call.cursorOverlay = undefined;
   closeHostNativeCapture(call);
@@ -4438,7 +4506,7 @@ async function acquireCapture(call, withAudio = true, display, purpose) {
   });
 }
 
-async function waitForCaptureFrame(call, track) {
+async function waitForCaptureFrame(call, track, timeout = 2500) {
   const probe = track.clone();
   let reader;
   let timer;
@@ -4446,7 +4514,7 @@ async function waitForCaptureFrame(call, track) {
     reader = new MediaStreamTrackProcessor({ track: probe, maxBufferSize: 1 }).readable.getReader();
     const deadline = new Promise((_, reject) => {
       call.cancelCaptureFrame = () => reject(Error('已停止等待新显示器画面。'));
-      timer = setTimeout(call.cancelCaptureFrame, 2500);
+      timer = setTimeout(call.cancelCaptureFrame, timeout);
     });
     const { value: frame } = await Promise.race([reader.read(), deadline]);
     if (!frame) throw Error('新显示器未提供画面。');
@@ -5825,8 +5893,11 @@ $('toggle-privacy').addEventListener('click', run(async () => {
   const next = !call.privacyActive;
   if (call.role === 'host') {
     await setHostPrivacy(call, next);
-  } else if (canControl(call)) {
-    sendData(call, { type: 'privacy', enabled: next });
+  } else if (!call.privacyRequest && canControl(call) && sendData(call, { type: 'privacy', enabled: next })) {
+    call.privacyRequest = setTimeout(() => {
+      call.privacyRequest = undefined;
+      if (current === call) notice('未收到防窥切换确认。');
+    }, 35_000);
   }
 }));
 $('toggle-host-output-mute').addEventListener('click', run(async () => {
@@ -5989,6 +6060,15 @@ $('privacy-settings-btn').addEventListener('click', () => {
   $('privacy-settings-dialog').showModal();
 });
 $('download-privacy-driver').addEventListener('click', run(() => api.downloadPrivacyDriver()));
+$('authorize-privacy-driver').addEventListener('click', run(async () => {
+  const button = $('authorize-privacy-driver');
+  button.disabled = true;
+  try {
+    const result = await api.authorizePrivacyDriver();
+    if (!result?.ok) throw Error(privacyErrors[result?.error] || privacyErrors['driver-access']);
+    button.textContent = '防窥驱动已授权';
+  } finally { button.disabled = false; }
+}));
 $('privacy-settings-close').addEventListener('click', () => $('privacy-settings-dialog').close());
 $('privacy-settings-form').addEventListener('submit', run(async (event) => {
   event.preventDefault();

@@ -48,7 +48,7 @@ function probeVirtualDisplayDriver(helperPath) {
   });
 }
 
-function openVirtualDisplayGuardian(helperPath, privacy = false) {
+function openVirtualDisplayGuardian(helperPath, privacy = false, elevate = false) {
   if (process.env.UU_QA_DIR) {
     const monitors = new Map();
     let superTakeover = false;
@@ -79,7 +79,8 @@ function openVirtualDisplayGuardian(helperPath, privacy = false) {
     };
   }
 
-  const child = spawn(helperPath, [privacy ? '--privacy-display' : '--virtual-display'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: true });
+  const mode = elevate ? '--privacy-display-bridge' : privacy ? '--privacy-display' : '--virtual-display';
+  const child = spawn(helperPath, [mode], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: true });
   let stopped = false;
   let buffer = '';
   let queue = Promise.resolve();
@@ -117,11 +118,11 @@ function openVirtualDisplayGuardian(helperPath, privacy = false) {
     catch { stop(); }
   });
 
-  function send(line) {
+  function send(line, timeout = 6000) {
     const run = queue.then(() => {
       if (stopped || !child.stdin.writable) return null;
       return new Promise((resolve) => {
-        pending = { resolve, timer: setTimeout(() => { finish(null); stop(); }, 6000) };
+        pending = { resolve, timer: setTimeout(() => { finish(null); stop(); }, timeout) };
         child.stdin.write(line + '\n');
       });
     });
@@ -130,11 +131,14 @@ function openVirtualDisplayGuardian(helperPath, privacy = false) {
   }
 
   return {
-    query: () => send('query'),
+    query: (timeout) => send('query', timeout),
+    preparePrivacy: (width, height) => send(`privacy-prepare ${width} ${height}`, 12_000),
+    isolatePrivacy: () => send('privacy-isolate', 12_000),
+    restorePrivacy: () => send('privacy-restore', 10_000),
     create: (slot, width, height, hz, extend = true) => send(`create ${slot} ${width} ${height} ${hz} ${extend ? 1 : 0}`),
     remove: (slot) => send(`remove ${slot}`),
-    superEnter: (slot, width, height, hz, takeover) => send(`super-enter ${slot} ${width} ${height} ${hz} ${takeover ? 1 : 0}`),
-    superExit: (slot) => send(`super-exit ${slot}`),
+    superEnter: (slot, width, height, hz, takeover) => send(`super-enter ${slot} ${width} ${height} ${hz} ${takeover ? 1 : 0}`, 12_000),
+    superExit: (slot) => send(`super-exit ${slot}`, 10_000),
     keep: () => send('keep'),
     stop,
     closed

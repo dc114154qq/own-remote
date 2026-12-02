@@ -3,13 +3,22 @@
 const { contextBridge, ipcRenderer, sharedTexture, webUtils } = require('electron');
 
 let nativeCapture;
+let pendingPrivacyCapture;
+
+function captureForToken(token) {
+  if (nativeCapture?.token === token) return nativeCapture;
+  if (pendingPrivacyCapture?.token === token) return pendingPrivacyCapture;
+}
 
 function stopNativeCapture(run, reason) {
-  if (!run || nativeCapture !== run) return;
-  nativeCapture = undefined;
+  if (!run) return;
+  if (nativeCapture === run) {
+    nativeCapture = undefined;
+    run.sink.srcObject = null;
+  } else if (pendingPrivacyCapture === run) pendingPrivacyCapture = undefined;
+  else return;
   clearTimeout(run.deadline);
   run.ready(false);
-  run.sink.srcObject = null;
   run.track.stop();
   void run.writer.abort().catch(() => {});
   if (reason) void ipcRenderer.invoke('remote:native-capture-stop', { id: run.id, token: run.token, failed: true }).catch(() => {});
@@ -17,13 +26,13 @@ function stopNativeCapture(run, reason) {
 
 sharedTexture?.setSharedTextureReceiver(async ({ importedSharedTexture }, token) => {
   let frame;
-  const run = nativeCapture;
+  const run = captureForToken(token);
   try {
-    if (!run || run.token !== token || run.writing || !(run.writer.desiredSize > 0)) return;
+    if (!run || run.writing || !(run.writer.desiredSize > 0)) return;
     run.writing = true;
     frame = importedSharedTexture.getVideoFrame();
     await run.writer.write(frame);
-    if (nativeCapture === run) {
+    if (captureForToken(token) === run) {
       clearTimeout(run.deadline);
       run.ready(true);
     }
@@ -38,8 +47,25 @@ sharedTexture?.setSharedTextureReceiver(async ({ importedSharedTexture }, token)
   }
 });
 
-async function startNativeCapture(id, display) {
-  if (nativeCapture || !sharedTexture || typeof MediaStreamTrackGenerator !== 'function') return null;
+ipcRenderer.on('remote:native-capture-readback', async (_event, { token, sequence, timestampUs, width, height, pixels }) => {
+  const run = captureForToken(token);
+  if (!run) return;
+  let frame;
+  try {
+    frame = new VideoFrame(pixels, { format: 'I420', codedWidth: width, codedHeight: height, timestamp: timestampUs,
+      colorSpace: { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false } });
+    await run.writer.write(frame);
+    if (captureForToken(token) === run) {
+      clearTimeout(run.deadline);
+      run.ready(true);
+      void ipcRenderer.invoke('remote:native-capture-readback-ack', { id: run.id, token, sequence }).catch(() => {});
+    }
+  } catch { stopNativeCapture(run, true); }
+  finally { frame?.close(); }
+});
+
+function prepareNativeCapture(id, privacy = false) {
+  if (pendingPrivacyCapture || (!privacy && nativeCapture) || !sharedTexture || typeof MediaStreamTrackGenerator !== 'function') return null;
   const sink = document.getElementById('native-capture-track');
   if (!sink) return null;
   const track = new MediaStreamTrackGenerator({ kind: 'video' });
@@ -47,15 +73,29 @@ async function startNativeCapture(id, display) {
   const token = crypto.randomUUID();
   let ready;
   const first = new Promise((resolve) => { ready = resolve; });
-  const run = { id, sink, track, writer, token, ready, writing: false, bitmaps: new Map() };
-  nativeCapture = run;
-  sink.srcObject = new MediaStream([track]);
+  const run = { id, sink, track, writer, token, ready, first, writing: false, bitmaps: new Map() };
+  if (privacy) pendingPrivacyCapture = run;
+  else {
+    nativeCapture = run;
+    sink.srcObject = new MediaStream([track]);
+  }
+  return run;
+}
+
+function nativeResult(run, result) {
+  const { width, height, hdrDisplay = false, bitsPerColor = 8 } = result;
+  return { token: run.token, size: { width, height }, displayColor: { hdrDisplay: hdrDisplay === true, bitsPerColor } };
+}
+
+async function startNativeCapture(id, display) {
+  const run = prepareNativeCapture(id);
+  if (!run) return null;
+  const { token } = run;
   run.deadline = setTimeout(() => stopNativeCapture(run, true), 3000);
   try {
     const started = await ipcRenderer.invoke('remote:native-capture-start', { id, token, display });
-    if (started && (display === undefined || await first) && nativeCapture === run) {
-      const { width, height, hdrDisplay = false, bitsPerColor = 8 } = started;
-      return { token, size: { width, height }, displayColor: { hdrDisplay: hdrDisplay === true, bitsPerColor } };
+    if (started && (display === undefined || await run.first) && nativeCapture === run) {
+      return nativeResult(run, started);
     }
   } catch { /* Use the existing display track if native capture cannot start. */ }
   stopNativeCapture(run);
@@ -63,20 +103,45 @@ async function startNativeCapture(id, display) {
   return null;
 }
 
+async function privacyCapture(channel, id, value, useNative) {
+  const run = useNative ? prepareNativeCapture(id, true) : null;
+  let started = false;
+  try {
+    const route = await ipcRenderer.invoke(channel, { id, ...value, captureToken: run?.token });
+    if (!run) return route;
+    if (route?.native && pendingPrivacyCapture === run) {
+      stopNativeCapture(nativeCapture);
+      pendingPrivacyCapture = undefined;
+      nativeCapture = run;
+      run.sink.srcObject = new MediaStream([run.track]);
+      started = true;
+      return { ...route, native: nativeResult(run, route.native) };
+    }
+    return route?.display ? { ...route, native: null } : route;
+  } finally {
+    if (run && !started) {
+      stopNativeCapture(run);
+      await ipcRenderer.invoke('remote:native-capture-stop', { id, token: run.token }).catch(() => {});
+    }
+  }
+}
+
 ipcRenderer.on('remote:native-capture-failed', (_event, token) => {
-  if (nativeCapture?.token === token) stopNativeCapture(nativeCapture);
+  stopNativeCapture(captureForToken(token));
 });
 ipcRenderer.on('remote:native-capture-cursor', (_event, { token, sample }) => {
-  if (nativeCapture?.token !== token) return;
-  nativeCapture.cursor = sample;
-  nativeCapture.onCursor?.();
+  const run = captureForToken(token);
+  if (!run) return;
+  run.cursor = sample;
+  run.onCursor?.();
 });
 ipcRenderer.on('remote:native-capture-cursor-bitmap', (_event, { token, bitmap }) => {
-  if (nativeCapture?.token !== token || !bitmap?.id) return;
-  if (nativeCapture.bitmaps.has(bitmap.id)) nativeCapture.bitmaps.delete(bitmap.id);
-  else if (nativeCapture.bitmaps.size >= 32) nativeCapture.bitmaps.delete(nativeCapture.bitmaps.keys().next().value);
-  nativeCapture.bitmaps.set(bitmap.id, bitmap);
-  if (nativeCapture.cursor?.bitmapId === bitmap.id) nativeCapture.onCursor?.();
+  const run = captureForToken(token);
+  if (!run || !bitmap?.id) return;
+  if (run.bitmaps.has(bitmap.id)) run.bitmaps.delete(bitmap.id);
+  else if (run.bitmaps.size >= 32) run.bitmaps.delete(run.bitmaps.keys().next().value);
+  run.bitmaps.set(bitmap.id, bitmap);
+  if (run.cursor?.bitmapId === bitmap.id) run.onCursor?.();
 });
 
 const maxDroppedFiles = 32;
@@ -147,9 +212,10 @@ contextBridge.exposeInMainWorld('remote', Object.freeze({
   setSessionMiniOpacity: (id, opacity) => ipcRenderer.invoke('remote:session-mini-opacity', { id, opacity }),
   setPreviewWindowOptions: (value) => ipcRenderer.invoke('remote:preview-window-options', value),
   toggleAllWindows: () => ipcRenderer.invoke('remote:toggle-all-windows'),
-  privacy: (id, enabled, remotely) => ipcRenderer.invoke('remote:privacy', { id, enabled, remotely }),
-  finishPrivacy: (id, switched) => ipcRenderer.invoke('remote:privacy-finish', { id, switched }),
+  privacy: (id, enabled, remotely, useNative) => privacyCapture('remote:privacy', id, { enabled, remotely }, useNative),
+  finishPrivacy: (id, switched, useNative) => privacyCapture('remote:privacy-finish', id, { switched }, useNative),
   downloadPrivacyDriver: () => ipcRenderer.invoke('remote:download-privacy-driver'),
+  authorizePrivacyDriver: () => ipcRenderer.invoke('remote:authorize-privacy-driver'),
   privacySettings: (value) => ipcRenderer.invoke('remote:privacy-settings', value),
   setWolRelayAllowed: (allowed) => ipcRenderer.invoke('remote:wol-relay-allowed', allowed),
   wakeRelay: (relayPeer, mac) => ipcRenderer.invoke('remote:wake-relay', { relayPeer, mac }),

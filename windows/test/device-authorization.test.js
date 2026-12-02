@@ -83,6 +83,7 @@ function fixture(nativeWorker, privacy) {
     data.bootProfileProjection = bootProfileProjection;
     data.setVirtualDisplayAllowed = (allowed) => { profile.virtualDisplayAllowed = allowed; };
     data.privacyEnabled = () => privacyScreen?.enabled === true;
+    data.privacyDisplayMetricsAllowed = (id) => privacyDisplayMetricsMayChange(active, { id });
     data.approveCapture = (display) => {
       active.switchCapture = { display, expires: performance.now() + 1000 };
     };
@@ -125,9 +126,21 @@ function fixture(nativeWorker, privacy) {
           const closed = new Promise((resolve) => { close = resolve; });
           return {
             closed,
-            query: async () => forPrivacy && !privacy.signedDriver
+            query: async () => forPrivacy && !privacy.signedDriver && !privacy.installed
               ? { ok: false, error: 'driver' }
               : { ok: true, state: { superTakeover: displayIds[0] === '303' } },
+            async preparePrivacy() {
+              privacy.updateDisplays(['101', '202', '303']);
+              return { ok: true, state: { superTakeover: false } };
+            },
+            async isolatePrivacy() {
+              privacy.updateDisplays(['303']);
+              return { ok: true, state: { superTakeover: true } };
+            },
+            async restorePrivacy() {
+              privacy.updateDisplays(['101', '202']);
+              return { ok: true, state: { superTakeover: false } };
+            },
             async superEnter(slot, width, height, hz, takeover) {
               assert.deepEqual([slot, width, height, hz, takeover], [0, 1920, 1080, 60, true]);
               privacy.updateDisplays(['303']);
@@ -207,6 +220,8 @@ test('physical-screen privacy commits only after capture switches and then permi
   assert.equal(switchDisplay('303').current, '303');
   assert.equal((await finish()).enabled, true);
   assert.equal(f.privacyEnabled(), true);
+  assert.equal(f.privacyDisplayMetricsAllowed('303'), true);
+  assert.equal(f.privacyDisplayMetricsAllowed('202'), false);
   assert.equal(f.state().active.id, id);
   assert.equal(click(), true);
   assert.match(f.writtenInput.at(-1), /^button\|0\|1\|479\|269\n$/);
@@ -216,6 +231,8 @@ test('physical-screen privacy commits only after capture switches and then permi
   assert.equal(click(), false);
   assert.equal(switchDisplay('202').current, '202');
   assert.equal((await finish()).enabled, false);
+  assert.equal(f.privacyDisplayMetricsAllowed('202'), true);
+  assert.equal(f.privacyDisplayMetricsAllowed('303'), false);
   assert.equal(native.stopped, true);
   assert.equal(click(), true);
   assert.match(f.writtenInput.at(-1), /^button\|0\|1\|2399\|269\n$/);
@@ -243,7 +260,7 @@ test('privacy requires local permission and a driver, and leaves input on the or
   f.close();
 });
 
-test('a disconnected or failed privacy switch closes its native topology lease', async () => {
+test('a failed privacy switch restores capture in the same room, and disconnect closes the native lease', async () => {
   for (const disconnect of [false, true]) {
     const native = { installed: true };
     const f = fixture(undefined, native);
@@ -252,12 +269,21 @@ test('a disconnected or failed privacy switch closes its native topology lease',
     const id = await f.offer();
     assert.equal(await f.ipc('remote:established', id), true);
     assert.equal((await f.ipc('remote:privacy', { id, enabled: true, remotely: true })).display, '303');
-    if (disconnect) f.close();
-    else assert.equal(await f.ipc('remote:privacy-finish', { id, switched: false }), null);
+    if (!disconnect) {
+      const route = await f.ipc('remote:privacy-finish', { id, switched: false });
+      assert.equal(route.display, '101');
+      f.approveCapture(route.display);
+      assert.equal(f.ipc('remote:switch-display', { id, display: route.display }).current, '101');
+      const state = await f.ipc('remote:privacy-finish', { id, switched: true });
+      assert.equal(state.enabled, false);
+      assert.equal(state.error, 'capture');
+      assert.equal(f.state().active.id, id);
+    }
+    f.close();
     assert.equal(native.stopped, true);
     assert.equal(f.state().active, undefined);
     assert.equal(f.privacyEnabled(), false);
-    assert.equal(f.ipc('remote:privacy-finish', { id, switched: true }), undefined);
+    assert.equal(await f.ipc('remote:privacy-finish', { id, switched: true }), undefined);
   }
 });
 

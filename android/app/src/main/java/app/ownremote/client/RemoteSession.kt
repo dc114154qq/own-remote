@@ -887,7 +887,7 @@ internal class RemoteSession(
 
     private fun recoveryExpired(): Boolean = recoveryExpiresAt?.let { SystemClock.elapsedRealtime() >= it } == true
 
-    fun setVideoQuality(quality: VideoQuality): Boolean {
+    fun setVideoQuality(quality: VideoQuality, privacyChanging: Boolean = false): Boolean {
         val channel = inputChannel ?: return false
         if (!channelReady() || pendingQuality != null || channel.bufferedAmount() > 32_768) return false
         if (quality.forHost(maxCustomBitrateKbps()) != quality) return false
@@ -899,7 +899,7 @@ internal class RemoteSession(
         }
         pendingQuality = quality
         main.removeCallbacks(qualityTimeout)
-        main.postDelayed(qualityTimeout, 6_000)
+        main.postDelayed(qualityTimeout, if (privacyChanging) 35_000 else 6_000)
         return true
     }
 

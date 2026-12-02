@@ -24,8 +24,10 @@ function makeVirtualDisplayUi({ api, getSession, sendCommand, onError, onNotice 
 
   function renderHostState(state) {
     hostSlots.replaceChildren();
-    if (!state?.driverInstalled) {
-      hostStatus.textContent = '未检测到 UU 虚拟显示器驱动。请以管理员身份运行 virtual-display/install-virtual-display.ps1 安装驱动。';
+    const unavailable = !state?.driverInstalled;
+    hostPreset.disabled = hostHz.disabled = $('host-virtual-display-create').disabled = unavailable;
+    if (unavailable) {
+      hostStatus.textContent = '额外的虚拟屏功能需要 Own Remote 虚拟显示驱动。';
       return;
     }
     hostStatus.textContent = `驱动已就绪 · 已创建 ${state.monitors.length} / ${state.maxSlots} 块虚拟屏${state.superTakeover ? '（超级屏物理接管中）' : ''}`;
@@ -54,7 +56,7 @@ function makeVirtualDisplayUi({ api, getSession, sendCommand, onError, onNotice 
   function renderRemoteState() {
     sessionSlots.replaceChildren();
     if (!remoteState.available) {
-      sessionStatus.textContent = '被控电脑未启用虚拟显示器授权，或尚未安装 UU 虚拟显示器驱动。';
+      sessionStatus.textContent = '被控电脑未启用虚拟显示器授权，或尚未安装 Own Remote 虚拟显示驱动。';
       return;
     }
     sessionStatus.textContent =

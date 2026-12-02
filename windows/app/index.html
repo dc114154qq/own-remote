@@ -467,8 +467,12 @@
             </div>
 
             <div class="uu-setting-row uu-setting-action-row">
-              <span class="uu-setting-copy"><strong>防窥屏驱动</strong><small>安装 Parsec 官方签名的虚拟显示驱动后，防窥可关闭物理屏输出</small></span>
-              <button id="download-privacy-driver" type="button">下载防窥驱动</button>
+              <span class="uu-setting-copy"><strong>防窥屏驱动</strong><small>防窥使用 UU 远程已安装的 GameViewer 虚拟显示驱动</small></span>
+              <button id="download-privacy-driver" type="button">打开 UU 安装页</button>
+            </div>
+            <div class="uu-setting-row uu-setting-action-row">
+              <span class="uu-setting-copy"><strong>防窥屏授权</strong><small>在被控电脑确认 Windows 提示，授权持续到退出 Own Remote</small></span>
+              <button id="authorize-privacy-driver" type="button">授权防窥驱动</button>
             </div>
 
             <label class="uu-setting-row restore-host">
@@ -794,7 +798,8 @@
 
     <dialog id="host-virtual-display-dialog" class="settings-dialog" aria-labelledby="host-virtual-display-title">
       <div class="form">
-        <h2 id="host-virtual-display-title">本机虚拟显示器（IddCx）</h2>
+        <h2 id="host-virtual-display-title">创建额外的虚拟显示器</h2>
+        <p class="muted">调整串流画质请在控制端连接后打开「画质」。</p>
         <p id="host-virtual-display-status" class="muted" role="status"></p>
         <div id="host-virtual-display-slots" class="remote-app-list"></div>
         <div class="controls">

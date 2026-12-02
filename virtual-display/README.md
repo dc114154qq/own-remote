@@ -2,15 +2,11 @@
 
 ## 防窥屏驱动安装
 
-在 Windows 被控端打开「设置 → 网络 → 下载防窥驱动」，运行下载的 Parsec 官方安装程序，
-并在 Windows 安装确认中核对发布者 **Parsec Cloud, Inc.**。安装后打开同页的
-「允许已信任设备管理虚拟屏、超级屏与无线副屏」。
-已配对设备连接后点「开启防窥屏」即可尝试关闭物理屏输出。
-安装器 SHA-256 为
-`e23332448fdaf5aa017cb308db5ef6855fac526a7ded05d80c039404126d5362`。
-[Parsec 官方安装程序](https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe)
+1. 在 Windows 被控端安装 UU 远程正式版。防窥屏复用其安装的 `GameViewer Virtual Display Adapter`。本项目的安装包不包含 UU 驱动。[UU 远程官方下载](https://uuyc.163.com/download/)
+2. 在被控端的「设置 → 网络」点「授权防窥驱动」并确认 Windows 提示。授权持续到退出 Own Remote。同页开启「允许已信任设备管理虚拟屏、超级屏与无线副屏」。
+3. 使用已配对且有操控权限的设备连接，在会话中开启防窥屏。关闭防窥或结束连接后，被控端恢复物理屏输出。
 
-下文的自建驱动用于手动创建虚拟屏、超级屏与无线扩展功能，也可供防窥屏使用。
+会话串流的分辨率和帧率可通过控制端的「画质」调整。下文的 Own Remote 驱动用于手动创建额外虚拟屏、超级屏和无线扩展屏。
 
 This directory contains the user-mode indirect display driver (`UuVirtualDisplay`) powering:
 - **B03**: Virtual monitors (up to 4 slots) and headless Windows host streaming.

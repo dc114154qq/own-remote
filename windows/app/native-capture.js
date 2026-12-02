@@ -114,14 +114,15 @@ function frameTexture(value, size, lastSequence, lastTimestamp) {
   };
 }
 
-function openNativeCapture({ binary, bounds, target, sharedTexture, available, failed, cursorChanged, bitmapReady,
+function openNativeCapture({ binary, bounds, target, sharedTexture, available, failed, cursorChanged, bitmapReady, readbackFrame,
   maxFps = defaultVideoFrameRate, start = spawn }) {
   const size = { width: bounds.width, height: bounds.height };
   let frameRate = maxFps && qualityFrameRates.has(maxFps) ? maxFps : defaultVideoFrameRate;
-  const child = start(binary, ['--parent', String(process.pid),
+  const args = ['--parent', String(process.pid),
     '--monitor-x', String(bounds.x + Math.floor(bounds.width / 2)),
-    '--monitor-y', String(bounds.y + Math.floor(bounds.height / 2)), '--max-fps', String(frameRate)],
-  { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    '--monitor-y', String(bounds.y + Math.floor(bounds.height / 2)), '--max-fps', String(frameRate)];
+  if (readbackFrame) args.push('--readback');
+  const child = start(binary, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   let stopped = false;
   let ready = false;
   let sentFrame = false;
@@ -131,6 +132,8 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
   let deadline;
   let lastSequence = 0;
   let lastTimestamp = 0;
+  let reading;
+  let readbackSequence = 0;
   let cursor;
   let displayColor = { hdrDisplay: false, bitsPerColor: 8 };
   let captureReady;
@@ -157,6 +160,22 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
 
   function acknowledge({ slot, sequence }) {
     if (!stopped && !child.stdin.destroyed) child.stdin.write(`ack ${slot} ${sequence}\n`);
+  }
+
+  function frameDelivered() {
+    sentFrame = true;
+    clearTimeout(deadline);
+    deadline = setTimeout(fail, 3000);
+    deadline.unref();
+    firstFrame(true);
+  }
+
+  function acknowledgeReadback(sequence) {
+    if (stopped || !available() || !readbackSequence || sequence !== readbackSequence) return false;
+    readbackSequence = 0;
+    acknowledge({ slot: 0, sequence });
+    frameDelivered();
+    return true;
   }
 
   function setFrameRate(fps) {
@@ -195,11 +214,7 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
       await sharedTexture.sendSharedTexture({ frame: target.frame, importedSharedTexture: imported }, target.token);
       if (stopped) return;
       if (!available()) return fail();
-      sentFrame = true;
-      clearTimeout(deadline);
-      deadline = setTimeout(fail, 3000);
-      deadline.unref();
-      firstFrame(true);
+      frameDelivered();
     } catch {
       if (!imported) {
         borrowed.delete(value.slot);
@@ -228,7 +243,15 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
       ready = true;
       captureReady(true);
     }
-    else if (value?.type === 'frame') queueFrame(value);
+    else if (value?.type === 'frame' && !readbackFrame) queueFrame(value);
+    else if (ready && value?.type === 'readback' && readbackFrame) {
+      const { sequence, timestampUs } = value;
+      if (!available() || readbackSequence || !Number.isSafeInteger(sequence) || sequence <= lastSequence ||
+          !Number.isSafeInteger(timestampUs) || timestampUs <= lastTimestamp) return fail();
+      lastSequence = sequence;
+      lastTimestamp = timestampUs;
+      reading = { pixels: Buffer.allocUnsafeSlow(size.width * size.height * 3 / 2), offset: 0, sequence, timestampUs };
+    }
     else if (ready && value?.type === 'cursor-bitmap') {
       const bitmap = nativeCursorBitmap(value);
       if (!bitmap) return fail();
@@ -245,7 +268,38 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
     } else fail();
   }
 
-  child.stdout.setEncoding('utf8').on('data', (chunk) => {
+  function readPackets(chunk) {
+    let offset = 0;
+    while (!stopped && offset < chunk.length) {
+      if (reading) {
+        const { pixels } = reading;
+        const length = Math.min(chunk.length - offset, pixels.length - reading.offset);
+        chunk.copy(pixels, reading.offset, offset, offset + length);
+        reading.offset += length;
+        offset += length;
+        if (reading.offset === pixels.length) {
+          const { sequence, timestampUs } = reading;
+          reading = undefined;
+          if (!available()) return fail();
+          readbackSequence = sequence;
+          try { readbackFrame({ sequence, timestampUs, pixels, ...size }); } catch { return fail(); }
+        }
+        continue;
+      }
+      const newline = chunk.indexOf(10, offset);
+      const end = newline < 0 ? chunk.length : newline;
+      if (partial.length + end - offset > maxLineLength) return fail();
+      partial += chunk.toString('utf8', offset, end);
+      if (newline < 0) return;
+      const line = partial;
+      partial = '';
+      offset = newline + 1;
+      dispatch(line);
+    }
+  }
+
+  if (readbackFrame) child.stdout.on('data', readPackets);
+  else child.stdout.setEncoding('utf8').on('data', (chunk) => {
     if (stopped) return;
     const lines = (partial + chunk).split('\n');
     partial = lines.pop();
@@ -256,16 +310,17 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
       dispatch(line);
     }
     void transferPending();
-  }).on('error', fail);
+  });
+  child.stdout.on('error', fail);
   child.stdin.on('error', fail);
   child.once('error', fail);
   child.once('exit', fail);
   child.stdout.once('end', fail);
-  deadline = setTimeout(fail, 2500);
+  deadline = setTimeout(fail, readbackFrame ? 4500 : 2500);
   deadline.unref();
 
   return {
-    stop, configured, started, setFrameRate,
+    stop, configured, started, setFrameRate, acknowledgeReadback,
     displayColor: () => ({ ...displayColor }),
     capturing: () => !stopped && ready && available(),
     usable: () => !stopped && sentFrame && available()

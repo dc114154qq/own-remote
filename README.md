@@ -45,7 +45,7 @@ Windows 窗口右上角和 Android「我的设备」旁有「检查更新」。�
 
 - [Windows 客户端](windows/README.md)包含连接设置、多屏、独立文件传输和命令行。
 - [Android 客户端](android/README.md)包含触控手势、系统键盘、画质、文件传输和签名构建。
-- [虚拟显示驱动](virtual-display/README.md)说明额外的构建和驱动签名要求。
+- 防窥屏会让 Windows 仅向虚拟显示器输出，控制端继续使用原连接。需要在被控端安装已签名的虚拟显示驱动、以管理员身份运行 Own Remote，并在设置中打开「允许远程虚拟屏操作」。控制端关闭防窥或结束会话时恢复本机显示。[虚拟显示驱动安装说明](virtual-display/README.md)
 
 ## 从源码构建
 

@@ -74,7 +74,7 @@ internal class RemoteSession(
     private val onIceDiagnostics: (String?) -> Unit,
     private val onDisplays: (String, List<RemoteDisplay>) -> Unit,
     private val onDisplaySwitch: (DisplaySwitchEvent) -> Unit,
-    private val onPrivacyState: (Boolean, Boolean) -> Unit,
+    private val onPrivacyState: (Boolean, Boolean, String) -> Unit,
     private val onHostMacs: (List<String>) -> Unit,
     private val onPowerResult: (String, Boolean) -> Unit,
     private val onQuickLatency: (String) -> Unit,
@@ -556,7 +556,7 @@ internal class RemoteSession(
                             "display-switch-result" -> receiveDisplaySwitchResult(message)
                             "view-ink-ready", "view-ink-stop" -> if (size <= 256) receiveViewingInk(message)
                             "privacy-state" -> if (size <= 96 && message.opt("enabled") is Boolean) {
-                                onPrivacyState(message.optBoolean("enabled"), message.optBoolean("failed"))
+                                onPrivacyState(message.optBoolean("enabled"), message.optBoolean("failed"), message.optString("error"))
                             }
                             "secure-desktop-state" -> if (size <= 96) {
                                 (message.opt("locked") as? Boolean)?.let { updateSecureDesktop(it, message.opt("canSignIn") == true) }

@@ -1927,7 +1927,7 @@ open class MainActivity : Activity() {
             setPadding(dp(14), dp(10), dp(12), dp(10))
         }
         privacyRow.addView(TextView(this).apply {
-            text = "电脑防窥屏（黑屏保护）"
+            text = "电脑防窥屏"
             textSize = 14f
             setTextColor(Color.rgb(240, 244, 250))
         }, LinearLayout.LayoutParams(0, -2, 1f))
@@ -4503,11 +4503,19 @@ open class MainActivity : Activity() {
         }
     }
 
-    private fun privacyStateReceived(enabled: Boolean, failed: Boolean) {
+    private fun privacyStateReceived(enabled: Boolean, failed: Boolean, error: String) {
         privacyEnabled = enabled
         privacyButton.text = if (enabled) "关防窥" else "防窥"
         syncDrawerTileStyles()
-        if (failed) showBanner("被控电脑未能切换防窥屏")
+        if (failed) showBanner(when (error) {
+            "driver" -> "被控电脑需要安装 Own Remote 虚拟显示驱动"
+            "driver-access" -> "请检查虚拟显示驱动，并以管理员身份运行被控端"
+            "permission" -> "请在被控电脑设置中允许远程虚拟屏操作"
+            "busy" -> "被控电脑显示器正在切换或被占用"
+            "topology" -> "Windows 无法将画面切换到虚拟屏"
+            "shortcut" -> "被控电脑的防窥恢复快捷键已被占用"
+            else -> "被控电脑未能切换防窥屏"
+        })
     }
 
     private fun hostMacsReceived(macs: List<String>) {

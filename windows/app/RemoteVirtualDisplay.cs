@@ -24,10 +24,10 @@ public static class RemoteVirtualDisplay
     private const uint QDC_ALL_PATHS = 0x00000001u;
     private const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002u;
     private const uint SDC_TOPOLOGY_EXTEND = 0x00000004u;
+    private const uint SDC_USE_DATABASE_CURRENT = 0x0000000fu;
     private const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x00000020u;
     private const uint SDC_APPLY = 0x00000080u;
     private const uint SDC_ALLOW_CHANGES = 0x00000400u;
-    private const uint SDC_SAVE_TO_DATABASE = 0x00000200u;
     private const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001u;
     private const uint DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL = 0x00000011u;
     private const uint DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2u;
@@ -264,23 +264,26 @@ public static class RemoteVirtualDisplay
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    private static bool SnapshotTopology(out DISPLAYCONFIG_PATH_INFO[] paths, out DISPLAYCONFIG_MODE_INFO[] modes)
+    private static bool ReadTopology(uint flags, out DISPLAYCONFIG_PATH_INFO[] paths, out DISPLAYCONFIG_MODE_INFO[] modes)
     {
         paths = null;
         modes = null;
-        uint pCount, mCount;
-        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out pCount, out mCount) != 0 || pCount == 0) return false;
-        paths = new DISPLAYCONFIG_PATH_INFO[pCount];
-        modes = new DISPLAYCONFIG_MODE_INFO[mCount];
-        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pCount, paths, ref mCount, modes, IntPtr.Zero) != 0)
+        for (int attempt = 0; attempt < 4; attempt++)
         {
-            paths = null;
-            modes = null;
-            return false;
+            uint pCount, mCount;
+            if (GetDisplayConfigBufferSizes(flags, out pCount, out mCount) != 0 || pCount == 0) return false;
+            var currentPaths = new DISPLAYCONFIG_PATH_INFO[pCount];
+            var currentModes = new DISPLAYCONFIG_MODE_INFO[mCount];
+            int status = QueryDisplayConfig(flags, ref pCount, currentPaths, ref mCount, currentModes, IntPtr.Zero);
+            if (status == 122) continue; // The display topology changed between the two calls.
+            if (status != 0 || pCount == 0) return false;
+            Array.Resize(ref currentPaths, (int)pCount);
+            Array.Resize(ref currentModes, (int)mCount);
+            paths = currentPaths;
+            modes = currentModes;
+            return true;
         }
-        Array.Resize(ref paths, (int)pCount);
-        Array.Resize(ref modes, (int)mCount);
-        return true;
+        return false;
     }
 
     private static bool IsRequestedVirtualTarget(DISPLAYCONFIG_PATH_TARGET_INFO target, uint slot)
@@ -300,13 +303,11 @@ public static class RemoteVirtualDisplay
 
     private static bool IsolateVirtualDisplays(uint slot)
     {
-        uint pCount, mCount;
-        if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out pCount, out mCount) != 0 || pCount == 0) return false;
-        var paths = new DISPLAYCONFIG_PATH_INFO[pCount];
-        var modes = new DISPLAYCONFIG_MODE_INFO[mCount];
-        if (QueryDisplayConfig(QDC_ALL_PATHS, ref pCount, paths, ref mCount, modes, IntPtr.Zero) != 0) return false;
+        DISPLAYCONFIG_PATH_INFO[] paths;
+        DISPLAYCONFIG_MODE_INFO[] modes;
+        if (!ReadTopology(QDC_ALL_PATHS, out paths, out modes)) return false;
         var virtualPaths = new List<DISPLAYCONFIG_PATH_INFO>();
-        for (int i = 0; i < pCount; i++)
+        for (int i = 0; i < paths.Length; i++)
         {
             if (IsRequestedVirtualTarget(paths[i].TargetInfo, slot))
             {
@@ -321,15 +322,30 @@ public static class RemoteVirtualDisplay
             }
         }
         if (virtualPaths.Count == 0) return false;
-        return SetDisplayConfig((uint)virtualPaths.Count, virtualPaths.ToArray(), mCount, modes,
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) == 0;
+        if (SetDisplayConfig(1, virtualPaths.ToArray(), (uint)modes.Length, modes,
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) != 0) return false;
+        return IsOnlyVirtualOutput(slot);
     }
 
-    private static void RestoreTopology(DISPLAYCONFIG_PATH_INFO[] paths, DISPLAYCONFIG_MODE_INFO[] modes)
+    private static bool IsOnlyVirtualOutput(uint slot)
     {
-        if (paths == null || paths.Length == 0) return;
-        SetDisplayConfig((uint)paths.Length, paths, modes != null ? (uint)modes.Length : 0u, modes,
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+        DISPLAYCONFIG_PATH_INFO[] paths;
+        DISPLAYCONFIG_MODE_INFO[] modes;
+        return ReadTopology(QDC_ONLY_ACTIVE_PATHS, out paths, out modes) && paths.Length == 1 &&
+            IsRequestedVirtualTarget(paths[0].TargetInfo, slot);
+    }
+
+    private static bool RestoreTopology(DISPLAYCONFIG_PATH_INFO[] paths, DISPLAYCONFIG_MODE_INFO[] modes)
+    {
+        if (paths == null || paths.Length == 0) return false;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (SetDisplayConfig((uint)paths.Length, paths, (uint)modes.Length, modes,
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) == 0) return true;
+            Thread.Sleep(150);
+        }
+        // A monitor may have been unplugged. Ask Windows to apply its saved layout for the current hardware.
+        return SetDisplayConfig(0, null, 0, null, SDC_APPLY | SDC_USE_DATABASE_CURRENT) == 0;
     }
 
     private static void ExtendTopology()
@@ -385,6 +401,7 @@ public static class RemoteVirtualDisplay
         var ownedSlots = new HashSet<uint>();
         DISPLAYCONFIG_PATH_INFO[] savedPaths = null;
         DISPLAYCONFIG_MODE_INFO[] savedModes = null;
+        uint? takeoverSlot = null;
         bool superTakeover = false;
         try
         {
@@ -399,7 +416,8 @@ public static class RemoteVirtualDisplay
                 {
                     case "query":
                         ok = QueryDriver(handle, out query);
-                        Console.WriteLine("{\"ok\":" + (ok ? "true" : "false") + ",\"state\":" + FormatState(ok, query, superTakeover) + "}");
+                        bool isolated = superTakeover && takeoverSlot.HasValue && IsOnlyVirtualOutput(takeoverSlot.Value);
+                        Console.WriteLine("{\"ok\":" + (ok ? "true" : "false") + ",\"state\":" + FormatState(ok, query, isolated) + "}");
                         break;
                     case "create":
                     {
@@ -428,7 +446,7 @@ public static class RemoteVirtualDisplay
                         uint slot;
                         if (parts.Length >= 2 && uint.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out slot))
                         {
-                            ok = RemoveSlot(handle, slot);
+                            ok = takeoverSlot != slot && RemoveSlot(handle, slot);
                             if (ok) ownedSlots.Remove(slot);
                         }
                         QueryDriver(handle, out query);
@@ -445,25 +463,37 @@ public static class RemoteVirtualDisplay
                             uint.TryParse(parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out h) &&
                             uint.TryParse(parts[4], NumberStyles.None, CultureInfo.InvariantCulture, out hz))
                         {
-                            bool saved = !takeover || SnapshotTopology(out savedPaths, out savedModes);
+                            bool free = QueryDriver(handle, out query) && slot < MaxSlots;
+                            for (int i = 0; free && i < Math.Min(query.ActiveCount, MaxSlots); i++)
+                                free = query.Monitors[i].Slot != slot;
+                            bool saved = free && !takeoverSlot.HasValue &&
+                                (!takeover || ReadTopology(QDC_ONLY_ACTIVE_PATHS, out savedPaths, out savedModes));
                             ok = saved && CreateSlot(handle, slot, w, h, hz);
                             if (ok)
                             {
                                 ownedSlots.Add(slot);
-                                Thread.Sleep(450);
                                 if (takeover)
                                 {
-                                    superTakeover = IsolateVirtualDisplays(slot);
-                                    if (!superTakeover)
+                                    takeoverSlot = slot;
+                                    for (int attempt = 0; attempt < 7 && !superTakeover; attempt++)
                                     {
-                                        RestoreTopology(savedPaths, savedModes);
+                                        Thread.Sleep(150);
+                                        superTakeover = IsolateVirtualDisplays(slot);
+                                    }
+                                    ok = superTakeover;
+                                    if (!ok && RestoreTopology(savedPaths, savedModes))
+                                    {
+                                        takeoverSlot = null;
                                         savedPaths = null;
                                         savedModes = null;
                                         if (RemoveSlot(handle, slot)) ownedSlots.Remove(slot);
-                                        ok = false;
                                     }
                                 }
-                                else ExtendTopology();
+                                else
+                                {
+                                    Thread.Sleep(450);
+                                    ExtendTopology();
+                                }
                             }
                         }
                         QueryDriver(handle, out query);
@@ -472,21 +502,22 @@ public static class RemoteVirtualDisplay
                     }
                     case "super-exit":
                     {
-                        if (superTakeover)
-                        {
-                            RestoreTopology(savedPaths, savedModes);
-                            savedPaths = null;
-                            savedModes = null;
-                            superTakeover = false;
-                            Thread.Sleep(250);
-                        }
                         uint slot;
-                        if (parts.Length >= 2 && uint.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out slot))
+                        if (parts.Length >= 2 && uint.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out slot) &&
+                            ownedSlots.Contains(slot) && (!takeoverSlot.HasValue ||
+                                (takeoverSlot == slot && RestoreTopology(savedPaths, savedModes))))
                         {
-                            RemoveSlot(handle, slot);
-                            ownedSlots.Remove(slot);
+                            if (takeoverSlot == slot)
+                            {
+                                takeoverSlot = null;
+                                savedPaths = null;
+                                savedModes = null;
+                                superTakeover = false;
+                            }
+                            ok = RemoveSlot(handle, slot);
+                            if (ok) ownedSlots.Remove(slot);
                         }
-                        ok = QueryDriver(handle, out query);
+                        ok = QueryDriver(handle, out query) && ok;
                         Console.WriteLine("{\"ok\":" + (ok ? "true" : "false") + ",\"state\":" + FormatState(true, query, superTakeover) + "}");
                         break;
                     }
@@ -503,7 +534,7 @@ public static class RemoteVirtualDisplay
         }
         finally
         {
-            if (superTakeover && savedPaths != null)
+            if (takeoverSlot.HasValue)
             {
                 try { RestoreTopology(savedPaths, savedModes); } catch { }
             }

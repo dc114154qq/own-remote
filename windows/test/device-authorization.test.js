@@ -18,7 +18,7 @@ function identity() {
   return { key: pair.privateKey, id: pair.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url') };
 }
 
-function fixture(nativeWorker) {
+function fixture(nativeWorker, privacy) {
   const host = identity();
   const viewer = identity();
   const handlers = new Map();
@@ -26,6 +26,7 @@ function fixture(nativeWorker) {
   const outgoing = [];
   const writtenInput = [];
   let inputStarts = 0;
+  let displayIds = ['101', '202'];
   const confirmations = [];
   let saved;
   let consentCount = 0;
@@ -36,20 +37,21 @@ function fixture(nativeWorker) {
   const electron = {
     app: {
       getPath: () => 'unused', commandLine: { getSwitchValue: () => '', appendSwitch() {} },
-      requestSingleInstanceLock: () => true, whenReady: () => new Promise(() => {}), on() {}
+      requestSingleInstanceLock: () => true, whenReady: () => new Promise(() => {}), on() {}, emit() {}
     },
     dialog: { showMessageBox: () => { consentCount++; return Promise.resolve(confirmations.shift()); } },
     Notification: { isSupported: () => false },
-    globalShortcut: { unregister() {} },
+    globalShortcut: { register: () => true, unregister() {} },
     safeStorage: { encryptString: (value) => value },
     protocol: { registerSchemesAsPrivileged() {} },
     ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
     sharedTexture: nativeWorker && { importSharedTexture() {} },
-    screen: { getPrimaryDisplay: () => ({ id: '101' }), getAllDisplays: () => ['101', '202'].map((id, index) => ({ id, scaleFactor: 1,
+    screen: { getPrimaryDisplay: () => ({ id: '101' }), getAllDisplays: () => displayIds.map((id, index) => ({ id, scaleFactor: 1,
       bounds: { x: index * 1920, y: 0, width: 1920, height: 1080 }, size: { width: 1920, height: 1080 } })),
     dipToScreenRect: (_window, bounds) => bounds }
   };
   const data = { host, viewer, win, outgoing };
+  if (privacy) privacy.updateDisplays = (ids) => { displayIds = ids; };
   const script = new vm.Script(source + `
     win = data.win;
     win.webContents.mainFrame.url = DISPLAY_URI;
@@ -79,6 +81,11 @@ function fixture(nativeWorker) {
     data.trustController = (permissions) => { profile.trustedControllers[data.viewer.id] = { permissions }; };
     data.canInput = (id, allowSecureAttention) => canHostInput(id, allowSecureAttention);
     data.bootProfileProjection = bootProfileProjection;
+    data.setVirtualDisplayAllowed = (allowed) => { profile.virtualDisplayAllowed = allowed; };
+    data.privacyEnabled = () => privacyScreen?.enabled === true;
+    data.approveCapture = (display) => {
+      active.switchCapture = { display, expires: performance.now() + 1000 };
+    };
     data.trustHost = (peer, grant) => { profile.trustedHosts[peer] = grant; };
     data.setQuality = (quality) => {
       profile.videoQualityByOrigin = updateVideoQualityChoice(profile.videoQualityByOrigin, profile.origin, data.viewer.id, quality);
@@ -109,6 +116,33 @@ function fixture(nativeWorker) {
       if (name === 'node:fs') return { existsSync: () => Boolean(nativeWorker),
         writeFileSync: (_target, value) => { saved = JSON.parse(value); }, renameSync() {} };
       if (name === './native-capture' && nativeWorker) return { openNativeCapture: nativeWorker };
+      if (name === './virtual-display' && privacy) return {
+        ...require(path.join(appDir, 'virtual-display')),
+        probeVirtualDisplayDriver: async () => ({ driverInstalled: privacy.installed, maxSlots: 4, monitors: [] }),
+        openVirtualDisplayGuardian() {
+          let close;
+          const closed = new Promise((resolve) => { close = resolve; });
+          return {
+            closed,
+            query: async () => ({ ok: true, state: { superTakeover: displayIds[0] === '303' } }),
+            async superEnter(slot, width, height, hz, takeover) {
+              assert.deepEqual([slot, width, height, hz, takeover], [0, 1920, 1080, 60, true]);
+              privacy.updateDisplays(['303']);
+              return { ok: true, state: { superTakeover: true } };
+            },
+            async superExit(slot) {
+              assert.equal(slot, 0);
+              privacy.updateDisplays(['101', '202']);
+              return { ok: true, state: { superTakeover: false } };
+            },
+            stop() {
+              privacy.updateDisplays(['101', '202']);
+              privacy.stopped = true;
+              close();
+            }
+          };
+        }
+      };
       if (name === './file-transfer') return { FileTransfer: class { async close() {} } };
       return name.startsWith('.') ? require(path.resolve(appDir, name)) : require(name);
     },
@@ -146,6 +180,81 @@ test('registered devices host on the primary screen by default and a saved stop 
   await f.ipc('remote:hosting', { enabled: false });
   assert.equal(f.saved().startupDisplay, null);
   assert.equal(f.startupHosting('Fixture', f.saved().startupDisplay), undefined);
+});
+
+test('physical-screen privacy commits only after capture switches and then permits the same session to click', async () => {
+  const native = { installed: true };
+  const f = fixture(undefined, native);
+  f.trustController(['view', 'input']);
+  f.setVirtualDisplayAllowed(true);
+  const id = await f.offer({ preferredDisplay: '202' });
+  assert.equal(await f.ipc('remote:established', id), true);
+  const toggle = (enabled) => f.ipc('remote:privacy', { id, enabled, remotely: true });
+  const switchDisplay = (display) => {
+    f.approveCapture(display);
+    return f.ipc('remote:switch-display', { id, display });
+  };
+  const finish = () => f.ipc('remote:privacy-finish', { id, switched: true });
+  const click = () => f.ipc('remote:input', { id, event: { type: 'button', button: 0, down: true, x: 0.25, y: 0.25 } });
+
+  assert.equal((await toggle(true)).display, '303');
+  assert.equal(f.privacyEnabled(), false);
+  assert.equal(click(), false);
+  assert.equal(switchDisplay('303').current, '303');
+  assert.equal((await finish()).enabled, true);
+  assert.equal(f.privacyEnabled(), true);
+  assert.equal(f.state().active.id, id);
+  assert.equal(click(), true);
+  assert.match(f.writtenInput.at(-1), /^button\|0\|1\|479\|269\n$/);
+  assert.equal(f.saved(), undefined, 'the temporary monitor is not saved as a preferred screen');
+
+  assert.equal((await toggle(false)).display, '202');
+  assert.equal(click(), false);
+  assert.equal(switchDisplay('202').current, '202');
+  assert.equal((await finish()).enabled, false);
+  assert.equal(native.stopped, true);
+  assert.equal(click(), true);
+  assert.match(f.writtenInput.at(-1), /^button\|0\|1\|2399\|269\n$/);
+  assert.equal(f.state().active.id, id);
+  f.close();
+});
+
+test('privacy requires local permission and a driver, and leaves input on the original desktop on rejection', async () => {
+  const native = { installed: false };
+  const f = fixture(undefined, native);
+  f.trustController(['view', 'input']);
+  const id = await f.offer();
+  assert.equal(await f.ipc('remote:established', id), true);
+  const request = { id, enabled: true, remotely: true };
+  assert.equal((await f.ipc('remote:privacy', request)).error, 'permission');
+  f.setVirtualDisplayAllowed(true);
+  assert.equal((await f.ipc('remote:privacy', request)).error, 'driver');
+
+  assert.equal(f.ipc('remote:view-only', { id, enabled: true }), true);
+  assert.equal((await f.ipc('remote:privacy', request)).error, 'permission');
+  assert.equal(f.ipc('remote:view-only', { id, enabled: false }), true);
+  assert.equal(f.privacyEnabled(), false);
+  assert.equal(f.ipc('remote:input', { id, event: { type: 'move', x: 0.3, y: 0.3 } }), true);
+  assert.equal(native.stopped, undefined);
+  f.close();
+});
+
+test('a disconnected or failed privacy switch closes its native topology lease', async () => {
+  for (const disconnect of [false, true]) {
+    const native = { installed: true };
+    const f = fixture(undefined, native);
+    f.trustController(['view', 'input']);
+    f.setVirtualDisplayAllowed(true);
+    const id = await f.offer();
+    assert.equal(await f.ipc('remote:established', id), true);
+    assert.equal((await f.ipc('remote:privacy', { id, enabled: true, remotely: true })).display, '303');
+    if (disconnect) f.close();
+    else assert.equal(await f.ipc('remote:privacy-finish', { id, switched: false }), null);
+    assert.equal(native.stopped, true);
+    assert.equal(f.state().active, undefined);
+    assert.equal(f.privacyEnabled(), false);
+    assert.equal(f.ipc('remote:privacy-finish', { id, switched: true }), undefined);
+  }
 });
 
 test('Windows lock retains an established session and suspends host access until local unlock', async () => {

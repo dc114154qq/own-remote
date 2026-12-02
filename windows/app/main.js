@@ -484,20 +484,18 @@ function updatePowerSaveBlocker() {
   }
 }
 
-function disablePrivacyScreen(notify = true) {
+function disablePrivacyScreen() {
   const owner = privacyScreen;
   if (!owner) return;
   privacyScreen = undefined;
-  owner.controller.abort();
-  try { globalShortcut.unregister('CommandOrControl+Alt+Shift+P'); } catch {}
-  for (const cover of owner.covers.values()) {
-    if (!cover.isDestroyed()) cover.destroy();
+  clearTimeout(owner.deadline);
+  owner.session.virtualTopologyChanging = false;
+  if (owner.shortcut) {
+    try { globalShortcut.unregister('CommandOrControl+Alt+Shift+P'); } catch {}
   }
+  owner.guardian?.stop();
   if (owner.outputMute && owner.outputMute === hostOutputMute) releaseHostOutputMute(owner.session);
-  updateTrayMenu();
-  if (owner.enabled && notify && active === owner.session) {
-    announce('privacy-state', { id: owner.session.id, enabled: false });
-  }
+  return owner.guardian?.closed;
 }
 
 function canShareScreen(session = active, maintainCapture = false) {
@@ -808,7 +806,7 @@ async function waitForAddedDisplay(beforeIds, timeoutMs = 3500) {
 }
 
 async function createHostVirtualDisplay({ slot, width, height, hz, extend = true } = {}, owner) {
-  const allowed = () => !owner || active === owner && canUseRemoteVirtualDisplay(owner);
+  const allowed = () => !privacyScreen && (!owner || active === owner && canUseRemoteVirtualDisplay(owner));
   const current = await queryVirtualDisplayState();
   if (!allowed()) throw Error('远端虚拟屏授权已结束。');
   if (!current.driverInstalled) throw Error('未安装 UU 虚拟显示器驱动。');
@@ -948,103 +946,154 @@ function findDisplay(id) {
   return screen.getAllDisplays().find((display) => String(display.id) === id);
 }
 
-async function preparePrivacyCover(owner, display) {
-  const id = String(display.id);
-  const cover = new BrowserWindow({
-    x: display.bounds.x,
-    y: display.bounds.y,
-    width: display.bounds.width,
-    height: display.bounds.height,
-    show: false,
-    frame: false,
-    transparent: false,
-    backgroundColor: '#000000',
-    alwaysOnTop: true,
-    skipTaskbar: true,
-    focusable: false,
-    resizable: false,
-    movable: false,
-    fullscreenable: false,
-    hasShadow: false,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
-  });
-  owner.covers.set(id, cover);
-  const { signal } = owner.controller;
-  const valid = () => !signal.aborted && owner.covers.get(id) === cover && findDisplay(id);
-  const onCoverClosed = () => {
-    if (privacyScreen === owner && owner.covers.get(id) === cover) disablePrivacyScreen();
-  };
-  cover.once('closed', onCoverClosed);
-  cover.webContents.once('render-process-gone', onCoverClosed);
-  try {
-    cover.setOpacity(0);
-    cover.setIgnoreMouseEvents(true);
-    cover.setAlwaysOnTop(true, 'screen-saver');
-    const blackCover = '<!doctype html><body style="margin:0;background:#000"></body>';
-    await cover.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(blackCover));
-    if (!valid()) return;
-    // Windows reports no capture affinity until the window has been shown.
-    cover.showInactive();
-    cover.setContentProtection(true);
-    const excluded = await windowExcludedFromCapture(cover, signal);
-    const target = valid();
-    if (!target) return;
-    if (!excluded) throw Error('无法排除显示器的防窥遮罩。');
-    cover.setBounds(target.bounds);
-    return cover;
-  } catch (error) {
-    if (valid()) throw error;
+async function waitForPrivacyDisplay(owner, entering) {
+  const deadline = performance.now() + 3500;
+  while (privacyScreen === owner && performance.now() < deadline) {
+    const displays = screen.getAllDisplays();
+    if (entering) {
+      if (displays.length === 1 && !owner.previous.has(String(displays[0].id))) return String(displays[0].id);
+    } else {
+      const target = displays.find((display) => String(display.id) === owner.previousDisplay) ??
+        displays.find((display) => owner.previous.has(String(display.id)));
+      if (target) return String(target.id);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
 
-async function enablePrivacyScreen(session, remotely) {
-  if (privacyScreen || !canEnablePrivacyScreen(session, remotely)) return;
-  const displays = screen.getAllDisplays();
-  if (!displays.some(({ id }) => String(id) === session.screen)) return;
-  const owner = { covers: new Map(), session, controller: new AbortController(), enabled: false };
-  privacyScreen = owner;
-  try {
-    const covers = await Promise.all(displays.map((display) => preparePrivacyCover(owner, display)));
-    if (privacyScreen !== owner || !canEnablePrivacyScreen(session, remotely) ||
-        covers.some((cover) => !cover || cover.isDestroyed())) return;
-    const currentDisplays = screen.getAllDisplays();
-    if (currentDisplays.length !== covers.length || currentDisplays.some(({ id }) => !owner.covers.has(String(id)))) return;
-    for (const display of currentDisplays) {
-      const cover = owner.covers.get(String(display.id));
-      cover.setBounds(display.bounds);
-      if (!process.env.UU_QA_DIR) cover.setOpacity(1);
-    }
-    owner.enabled = true;
-    closeHostInk(session, true);
-    revokePreviewInput(session, true);
-    if (!process.env.UU_QA_DIR) {
-      try { globalShortcut.register('CommandOrControl+Alt+Shift+P', () => disablePrivacyScreen()); } catch {}
-    }
-    if (profile.privacySettings?.autoMute === true && !hostOutputMute && profile?.hostOutputMuteAllowed === true) {
-      session.hostOutputMuteRenewed = performance.now();
-      void setHostOutputMute({ id: session.id, muted: true, remote: false, audioWasPresent: false }).catch(() => {});
-      owner.outputMute = hostOutputMute;
-    }
-  } finally {
-    if (privacyScreen === owner && !owner.enabled) disablePrivacyScreen(false);
-  }
+function privacyState(enabled, error) {
+  return { enabled, ...(error ? { failed: true, error } : {}) };
 }
 
-async function coverAddedDisplay(owner, display) {
-  if (owner.covers.has(String(display.id))) return;
+function privacyTopologyFailed(owner) {
+  if (privacyScreen === owner) closeSession('防窥切换未能确认画面，已结束连接，正在恢复本机显示。', true);
+}
+
+async function beginPrivacyChange(session, enabled, remotely) {
+  const current = privacyScreen;
+  if (current?.phase || Boolean(current?.enabled) === enabled) return privacyState(Boolean(current?.enabled));
+  if (enabled && (!session.established || session.restartPending || session.secureDesktop || clientLocked() ||
+      clientLockPrompt || session.virtualTopologyChanging || session.captureRequest?.expires > performance.now() ||
+      session.switchCapture?.expires > performance.now() ||
+      superScreenSlot !== null || wirelessDisplaySlot !== null || displayModeOwner)) return privacyState(false, 'busy');
+  if (enabled && remotely && (profile.virtualDisplayAllowed !== true ||
+      !profile.trustedControllers[session.peer]?.permissions?.includes('input'))) return privacyState(false, 'permission');
+
+  let owner = current;
+  if (enabled) {
+    const previousDisplay = findDisplay(session.screen);
+    if (!previousDisplay) return privacyState(false, 'busy');
+    owner = { session, enabled: false, previousDisplay: session.screen,
+      previous: new Set(screen.getAllDisplays().map((display) => String(display.id))) };
+    privacyScreen = owner;
+  }
+  owner.phase = enabled ? 'enter' : 'exit';
+  session.virtualTopologyChanging = true;
+  owner.deadline = setTimeout(() => privacyTopologyFailed(owner), 24_000);
+  closeHostInk(session, true);
+  revokePreviewInput(session, true);
+  if (inputHelper?.stdin.writable) writeInputCommands(['release']);
+
+  const owns = () => privacyScreen === owner && canShareScreen(session);
+  if (!owns()) return null;
   try {
-    const cover = await preparePrivacyCover(owner, display);
-    if (privacyScreen === owner && cover && !process.env.UU_QA_DIR) cover.setOpacity(1);
+    if (enabled) {
+      const state = await queryVirtualDisplayState();
+      if (!owns()) return null;
+      if (!state.driverInstalled) {
+        disablePrivacyScreen();
+        return privacyState(false, 'driver');
+      }
+      const slot = nextFreeVirtualSlot(state);
+      if (slot < 0) {
+        disablePrivacyScreen();
+        return privacyState(false, 'busy');
+      }
+      const source = findDisplay(owner.previousDisplay);
+      if (!source) {
+        disablePrivacyScreen();
+        return privacyState(false, 'busy');
+      }
+      if (!process.env.UU_QA_DIR) {
+        owner.shortcut = globalShortcut.register('CommandOrControl+Alt+Shift+P', () => {
+          if (privacyScreen === owner) closeSession('已从本机结束防窥连接。', true);
+        });
+        if (!owner.shortcut) {
+          disablePrivacyScreen();
+          return privacyState(false, 'shortcut');
+        }
+      }
+      const [, , w, h] = physicalDisplayBounds(source);
+      // Retain the selected screen's aspect ratio within the driver limits.
+      const scale = Math.min(1, 3840 / Math.max(w, h), Math.sqrt(3840 * 2160 / (w * h)));
+      const width = Math.max(640, Math.floor(w * scale / 2) * 2);
+      const height = Math.max(480, Math.floor(h * scale / 2) * 2);
+      const guardian = openVirtualDisplayGuardian(inputHelperPath());
+      owner.guardian = guardian;
+      owner.slot = slot;
+      const connection = await guardian.query();
+      if (!owns()) return null;
+      if (!connection?.ok) {
+        disablePrivacyScreen();
+        return privacyState(false, 'driver-access');
+      }
+      void guardian.closed.then(() => privacyTopologyFailed(owner));
+      const result = await guardian.superEnter(slot, width, height, 60, true);
+      if (!owns()) return null;
+      if (!result?.ok || result.state?.superTakeover !== true) {
+        // A verified rejection before physical outputs change can leave the original route running.
+        if (result?.ok === false && findDisplay(owner.previousDisplay)) {
+          disablePrivacyScreen();
+          return privacyState(false, 'topology');
+        }
+        throw Error('无法确认物理屏已关闭。');
+      }
+    } else {
+      const result = await owner.guardian.superExit(owner.slot);
+      if (!owns()) return null;
+      if (!result?.ok || result.state?.superTakeover !== false) throw Error('无法恢复原显示配置。');
+    }
+    owner.target = await waitForPrivacyDisplay(owner, enabled);
+    if (!owns()) return null;
+    if (!owner.target) throw Error('未找到切换后的显示器。');
+    app.emit('uu-invalidate-desktop-sources', false);
+    return { display: owner.target };
   } catch {
-    if (privacyScreen !== owner) return;
-    disablePrivacyScreen(false);
-    announce('privacy-state', { id: owner.session.id, enabled: false, failed: true });
+    privacyTopologyFailed(owner);
+    return null;
   }
 }
 
-function canEnablePrivacyScreen(session, remotely) {
-  return canShareScreen(session) && !clientLockPrompt && !session.secureDesktop &&
-    (!remotely || canHostInput(session.id));
+async function finishPrivacyChange(session, switched) {
+  const owner = privacyScreen;
+  if (!owner?.phase || !owner.target || owner.session !== session) return null;
+  const entering = owner.phase === 'enter';
+  if (!switched || session.screen !== owner.target || !findDisplay(owner.target) ||
+      (entering && screen.getAllDisplays().length !== 1)) {
+    privacyTopologyFailed(owner);
+    return null;
+  }
+  if (!entering) {
+    disablePrivacyScreen();
+    return privacyState(false);
+  }
+  const confirmed = await owner.guardian.query();
+  if (privacyScreen !== owner) return null;
+  if (!confirmed?.ok || confirmed.state?.superTakeover !== true ||
+      !findDisplay(owner.target) || screen.getAllDisplays().length !== 1) {
+    privacyTopologyFailed(owner);
+    return null;
+  }
+  clearTimeout(owner.deadline);
+  owner.phase = undefined;
+  session.virtualTopologyChanging = false;
+  owner.enabled = true;
+  if (profile.privacySettings?.autoMute === true && !hostOutputMute && profile.hostOutputMuteAllowed === true) {
+    session.hostOutputMuteRenewed = performance.now();
+    void setHostOutputMute({ id: session.id, muted: true, remote: false, audioWasPresent: false }).catch(() => {});
+    owner.outputMute = hostOutputMute;
+  }
+  return privacyState(true);
 }
 
 function updateTrayMenu() {
@@ -1726,7 +1775,7 @@ function closeSession(message = '连接已断开。', notifyPeer = false, preser
     clearControllerRecovery(message);
     hostRecovery = undefined;
   }
-  disablePrivacyScreen(false);
+  const restoringPrivacy = disablePrivacyScreen();
   stopClipboardWatcher();
   if (!active) return;
   const session = active;
@@ -1755,7 +1804,10 @@ function closeSession(message = '连接已断开。', notifyPeer = false, preser
   clearSessionAppsRoute(session);
   active = undefined;
   session?.finishTurnRequest?.(null);
-  if (session.role === 'host') void releaseHostVirtualDisplays(session);
+  if (session.role === 'host' && session.virtualSlots?.size) {
+    if (restoringPrivacy) void restoringPrivacy.then(() => releaseHostVirtualDisplays(session));
+    else void releaseHostVirtualDisplays(session);
+  }
   if (session.role === 'controller' && !session.established && !session.cliCanceled) {
     cliFailure = { deviceId: session.peer, connectionState: 'failed', lastError: message };
   }
@@ -1772,7 +1824,8 @@ function closeSession(message = '连接已断开。', notifyPeer = false, preser
   }
   if (session.role === 'host' && session.authorized && session.established && session.permission.includes('view') &&
       profile?.lockOnDisconnect === true && !stopping && !hostingPaused) {
-    if (restoringScreenMode) lockAfterDisplayRestore(restoringScreenMode);
+    const restoringDisplay = restoringPrivacy || restoringScreenMode;
+    if (restoringDisplay) lockAfterDisplayRestore(restoringDisplay);
     else lockAfterDisconnect();
   }
   updateTrayMenu();
@@ -3024,7 +3077,7 @@ function preventModeMonitorSwitch(session, display) {
 }
 
 async function sessionScreenModes(id, request = null) {
-  if (!canUseSessionApps(id) || profile.displayModesEnabled !== true) return null;
+  if (privacyScreen || !canUseSessionApps(id) || profile.displayModesEnabled !== true) return null;
   const session = active;
   const displayId = session.screen;
   if (!/^-?\d{1,16}$/.test(displayId) || (request && (request.display !== displayId || localInputSuspended()))) return null;
@@ -3157,12 +3210,13 @@ function writeScopedInput(session, owner, commands) {
 
 function input(value) {
   if (!canHostInput(value?.id) || !value.event || typeof value.event !== 'object') return false;
+  if (active.virtualTopologyChanging && value.event.type !== 'release') return false;
   const command = inputCommand(value.event);
   return Boolean(command && writeScopedInput(active, active, [command]));
 }
 
 function inputTrackpad(value) {
-  if (!canHostInput(value?.id) || value.display !== active.screen || !Array.isArray(value.moves) ||
+  if (!canHostInput(value?.id) || active.virtualTopologyChanging || value.display !== active.screen || !Array.isArray(value.moves) ||
       value.moves.length < 1 || value.moves.length > TRACKPAD_HISTORY_MAX || !value.moves.every(isTrackpadDelta)) return false;
   const bounds = physicalDisplayBounds();
   return writeScopedInput(active, active, value.moves.map(([dx, dy]) => ['trackmove', dx, dy, ...bounds].join('|')));
@@ -3425,10 +3479,13 @@ function bindIpc() {
   });
   handle('remote:virtual-display-state', () => queryVirtualDisplayState());
   handleSetting('remote:virtual-display-create', (spec) => createHostVirtualDisplay(spec));
-  handleSetting('remote:virtual-display-remove', (slot) => removeHostVirtualDisplay(slot));
+  handleSetting('remote:virtual-display-remove', (slot) => {
+    if (privacyScreen) throw Error('请先关闭防窥屏。');
+    return removeHostVirtualDisplay(slot);
+  });
   handle('remote:session-virtual-display', async ({ id, action, spec } = {}) => {
     const session = active;
-    if (!canUseRemoteVirtualDisplay(session) || session.id !== id) {
+    if (privacyScreen || !canUseRemoteVirtualDisplay(session) || session.id !== id) {
       return { ok: false, available: false, superScreen: false, wirelessDisplay: false, maxSlots: 4, monitors: [] };
     }
     if (action === 'query') {
@@ -3661,6 +3718,7 @@ function bindIpc() {
       throw Error('当前会话无法切换显示器。');
     }
     preventModeMonitorSwitch(active, display);
+    if (privacyScreen && display !== privacyScreen.target) throw Error('防窥期间不能切换到其他显示器。');
     const approval = active.switchCapture;
     if (!approval || approval.display !== display || approval.expires <= performance.now()) {
       throw Error('新显示器的采集未获批准或已过期。');
@@ -3684,7 +3742,7 @@ function bindIpc() {
         pointOutsideBounds(screen.getCursorScreenPoint(), target.bounds)) {
       input({ id: active.id, event: { type: 'move', x: 0.5, y: 0.5 } });
     }
-    if (profile.trustedControllers[active.peer] && superScreenSlot === null && wirelessDisplaySlot === null &&
+    if (!privacyScreen && profile.trustedControllers[active.peer] && superScreenSlot === null && wirelessDisplaySlot === null &&
         !(active.virtualSlots?.size > 0) && validPreferredDisplay(display) &&
         profile.trustedControllers[active.peer].preferredDisplay !== display) {
       profile.trustedControllers[active.peer].preferredDisplay = display;
@@ -3694,15 +3752,16 @@ function bindIpc() {
     return { current: active.screen, displays: allDisplaysInfo() };
   });
 
-  handle('remote:privacy', async ({ id, enabled, remotely } = {}) => {
+  handle('remote:privacy', ({ id, enabled, remotely } = {}) => {
     const session = active;
     if (!canShareScreen(session) || session.id !== id || typeof enabled !== 'boolean' || typeof remotely !== 'boolean') return;
-    if (enabled) await enablePrivacyScreen(session, remotely).catch(() => {});
-    else if (!remotely || canHostInput(id)) disablePrivacyScreen(false);
-    if (active !== session) return;
-    updateTrayMenu();
-    const state = Boolean(privacyScreen?.enabled);
-    announce('privacy-state', { id, enabled: state, failed: state !== enabled });
+    if (remotely && !canHostInput(id)) return privacyState(Boolean(privacyScreen?.enabled), 'permission');
+    return beginPrivacyChange(session, enabled, remotely);
+  });
+  handle('remote:privacy-finish', ({ id, switched } = {}) => {
+    if (canShareScreen() && active.id === id && typeof switched === 'boolean') {
+      return finishPrivacyChange(active, switched);
+    }
   });
 
   handleSetting('remote:enroll', async ({ origin, name, token }) => {
@@ -3812,6 +3871,7 @@ function bindIpc() {
         throw Error('请选择有效的显示器（无物理屏时请开启无头虚拟屏并安装驱动）。');
       }
     }
+    if (enabled && privacyScreen) throw Error('请先关闭防窥屏。');
     if (!enabled || resolvedDisplay !== selectedDisplay) hostRecovery = undefined;
     if (active?.role === 'host' && (!enabled || resolvedDisplay !== selectedDisplay)) closeSession('本机已停止屏幕共享。', true);
     if (activeFileSession?.role === 'host' && !enabled) closeFileSession('本机已停止被控共享。', true);
@@ -3824,7 +3884,6 @@ function bindIpc() {
     }
     if (!allowHosting) {
       hostCode = undefined;
-      disablePrivacyScreen(false);
       announce('pin-cleared');
     }
     updatePowerSaveBlocker();
@@ -4044,7 +4103,10 @@ function bindIpc() {
     const preview = purpose === 'preview';
     const target = preview || display !== undefined ? display : session.screen;
     if (typeof target !== 'string' || !findDisplay(target)) throw Error('目标显示器不可用。');
-    if (!preview) preventModeMonitorSwitch(session, target);
+    if (!preview) {
+      preventModeMonitorSwitch(session, target);
+      if (privacyScreen && target !== privacyScreen.target) throw Error('防窥期间不能采集其他显示器。');
+    }
     if (preview && target === session.screen) throw Error('请选择另一台显示器。');
     if (preview && privacyScreen) throw Error('请先关闭防窥屏。');
     const now = performance.now();
@@ -4335,7 +4397,7 @@ function pauseHosting(message) {
 function onWindowsLocked() {
   windowsSessionLocked = true;
   const session = active;
-  if (profile?.keepSessionOnLock === false || session?.role !== 'host' || !session.established ||
+  if (privacyScreen || profile?.keepSessionOnLock === false || session?.role !== 'host' || !session.established ||
       session.fileOnly || session.tcpOnly) {
     pauseHosting('Windows 已锁定，会话已断开。');
     updatePowerSaveBlocker();
@@ -4345,7 +4407,6 @@ function onWindowsLocked() {
   session.secureDesktop = true;
   hostCode = undefined;
   hostRecovery = undefined;
-  disablePrivacyScreen();
   finishClientLockPrompt(clientLockPrompt);
   stopInput();
   stopClipboardWatcher();
@@ -4425,11 +4486,9 @@ app.whenReady().then(() => {
   updatePowerSaveBlocker();
   screen.on('display-removed', (_event, display) => {
     const removedId = String(display.id);
-    const cover = privacyScreen?.covers.get(removedId);
-    if (cover) {
-      privacyScreen.covers.delete(removedId);
-      if (!cover.isDestroyed()) cover.destroy();
-      if (!privacyScreen.covers.size) disablePrivacyScreen();
+    if (privacyScreen?.enabled && !privacyScreen.phase && privacyScreen.target === removedId) {
+      privacyTopologyFailed(privacyScreen);
+      return;
     }
     if (active?.previewCaptureGrant?.display === removedId) active.previewCaptureGrant = undefined;
     if (active?.captureRequest?.preview && active.captureRequest.display === removedId) active.captureRequest = undefined;
@@ -4437,7 +4496,7 @@ app.whenReady().then(() => {
       revokePreviewInput(active, true, true, removedId);
     }
     if (miniWindow) leaveSessionMini(active, true);
-    if (removedId === selectedDisplay && !active?.virtualTopologyChanging && superScreenSlot === null) {
+    if (removedId === selectedDisplay && !privacyScreen && !active?.virtualTopologyChanging && superScreenSlot === null) {
       allowHosting = false;
       selectedDisplay = undefined;
       hostCode = undefined;
@@ -4449,13 +4508,14 @@ app.whenReady().then(() => {
     app.emit('uu-invalidate-desktop-sources', true);
   });
   screen.on('display-added', (_event, display) => {
-    if (privacyScreen?.enabled) void coverAddedDisplay(privacyScreen, display);
+    if (privacyScreen?.enabled && !privacyScreen.phase && String(display.id) !== privacyScreen.target) {
+      privacyTopologyFailed(privacyScreen);
+    }
     announce('display-change');
     app.emit('uu-invalidate-desktop-sources', true);
   });
   screen.on('display-metrics-changed', (_event, display, changedMetrics) => {
     const displayId = String(display.id);
-    privacyScreen?.covers.get(displayId)?.setBounds(display.bounds);
     if (active?.hostInk?.display === displayId) closeHostInk(active, true);
     if (active?.previewInputs?.has(displayId) || active?.previewInput?.display === displayId) {
       revokePreviewInput(active, false, true, displayId);
@@ -4489,7 +4549,6 @@ app.on('before-quit', (event) => {
   stopCliBridge?.();
   clearTimeout(reconnect);
   finishClientLockPrompt(clientLockPrompt);
-  disablePrivacyScreen(false);
   if (powerBlockerId !== null) {
     try { if (powerSaveBlocker.isStarted(powerBlockerId)) powerSaveBlocker.stop(powerBlockerId); } catch {}
     powerBlockerId = null;

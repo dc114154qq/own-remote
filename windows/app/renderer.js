@@ -727,33 +727,76 @@ async function setHostPreview(call, target, request, slotIndex = 0) {
   }
 }
 
+const privacyErrors = {
+  driver: '被控电脑需要安装 Own Remote 虚拟显示驱动。',
+  'driver-access': '无法打开被控电脑的虚拟显示驱动。请检查驱动，并以管理员身份运行 Own Remote。',
+  permission: '请在被控电脑设置中允许远程虚拟屏操作，并使用已配对的设备。',
+  busy: '显示器正在切换或被占用，请结束其他虚拟屏或分辨率操作后重试。',
+  topology: 'Windows 无法将画面切换到虚拟屏。',
+  shortcut: '被控电脑的防窥恢复快捷键已被占用。'
+};
+
+function showPrivacyState(call, { enabled, failed, error }) {
+  call.privacyActive = enabled === true;
+  if (call.role === 'controller' && call.privacyActive) {
+    stopViewerAnnotation(call, true);
+    clearPreviewControllerBinding(call);
+    closeAllPreviewWindows();
+  }
+  $('toggle-privacy').textContent = call.privacyActive ? '关闭防窥屏' : '开启防窥屏';
+  if (failed) notice(Object.hasOwn(privacyErrors, error) ? privacyErrors[error] : '被控电脑未能切换防窥屏。');
+  if (call.role === 'controller') refreshPreview(call);
+  else sendData(call, { type: 'privacy-state', enabled: call.privacyActive, failed, error });
+}
+
 async function setHostPrivacy(call, enabled, remotely = false) {
   if (current !== call || call.privacyChanging || (remotely && !canControl(call))) return;
-  if (enabled && (call.previewChanging || call.switchingDisplay || call.changingVirtualTopology)) {
-    if (remotely) sendData(call, { type: 'privacy-state', enabled: Boolean(call.privacyActive), failed: true });
-    else notice('屏幕切换中，请稍后再开启防窥屏。');
+  if (call.previewChanging || call.switchingDisplay || call.promotingNativeCapture || call.qualityApplying ||
+      call.changingVirtualTopology || call.changingScreenMode) {
+    showPrivacyState(call, { enabled: Boolean(call.privacyActive), failed: true, error: 'busy' });
     return;
   }
-  call.privacyChanging = true;
+  call.privacyChanging = call.changingVirtualTopology = true;
+  suspendHostMotion(call, true);
+  call.hostCursor?.stop();
   try {
-    await api.privacy(call.id, enabled, remotely);
+    if (enabled) {
+      if ((call.previewSlots || []).some((slot) => slot.displayId)) {
+        await stopHostPreview(call);
+        for (const slot of call.previewSlots) sendPreviewState(call, slot, 0, true);
+      }
+      stopHostAnnotation(call, true);
+    }
+    const route = await api.privacy(call.id, enabled, remotely);
+    if (current !== call || !route) return;
+    const state = route.display
+      ? await api.finishPrivacy(call.id, (await switchHostDisplay(call, route.display, true)) === true)
+      : route;
+    if (current === call && state) showPrivacyState(call, state);
+  } catch {
+    if (current === call) void api.close(call.id).catch(() => {});
   } finally {
-    call.privacyChanging = false;
+    call.privacyChanging = call.changingVirtualTopology = false;
+    if (current === call && call.nativeCapture?.failed) void restoreHostVideo(call);
+    else if (current === call && call.videoSender?.track?.readyState === 'ended') void api.close(call.id).catch(() => {});
+    else syncHostCursor(call);
+    if (current === call) void sendHostScreenModes(call);
   }
 }
 
-async function switchHostDisplay(call, targetId) {
-  const result = (ok) => sendData(call, { type: 'display-switch-result', display: targetId, ok });
+async function switchHostDisplay(call, targetId, privacySwitch = false) {
+  const result = (ok) => {
+    if (!privacySwitch) sendData(call, { type: 'display-switch-result', display: targetId, ok });
+    return ok;
+  };
   if (current !== call || call.role !== 'host' || !call.permissions.includes('view')) return;
   if (call.hostSecureDesktop || call.lockedMedia || call.switchingDisplay || call.promotingNativeCapture ||
-      call.previewChanging || call.privacyChanging || !targetId) {
-    result(false);
-    return;
+      call.previewChanging || (!privacySwitch && (call.privacyChanging || call.privacyActive)) || !targetId) {
+    return result(false);
   }
-  if (targetId === call.displayId) {
+  if (targetId === call.displayId && !privacySwitch) {
     sendHostDisplays(call);
-    result(true);
-    return;
+    return result(true);
   }
   call.switchingDisplay = true;
   call.hostCursor?.stop();
@@ -797,9 +840,10 @@ async function switchHostDisplay(call, targetId) {
     const mids = advertisedPreviewMids(call);
     sendData(call, { type: 'displays', current: info.current, displays: info.displays, switchResult: true,
       previewMid: mids[0], ...(mids.length ? { previewMids: mids } : {}) });
-    result(true);
     if (call.cursorNegotiated) call.startupNativeTrack = replacement;
+    result(true);
     await setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
+    return true;
   } catch (error) {
     if (!currentDesktop()) return;
     if (!committed && replacement && call.videoSender?.track === replacement) {
@@ -818,8 +862,8 @@ async function switchHostDisplay(call, targetId) {
       return;
     }
     sendHostDisplays(call);
-    result(false);
     notice('切换显示器失败：' + errorMessage(error));
+    return result(false);
   } finally {
     // Failed switches can keep using the previous cursorless video track.
     if (!committed) {
@@ -829,7 +873,7 @@ async function switchHostDisplay(call, targetId) {
     call.switchingDisplay = false;
     if (call.nativeCapture?.failed) void restoreHostVideo(call);
     else syncHostCursor(call);
-    if (current === call && committed) void sendHostScreenModes(call);
+    if (current === call && committed && !privacySwitch) void sendHostScreenModes(call);
   }
 }
 
@@ -2642,7 +2686,8 @@ function acceptInputRate(call, count = 1) {
 
 function inputRouteReady(call) {
   return current === call && canControl(call) && !call.inputFailed && isMotionControl(call.channel) &&
-    call.rtc.connectionState === 'connected' && !call.inputRestartPending && !call.switchingDisplay && routeAllowed(call);
+    call.rtc.connectionState === 'connected' && !call.inputRestartPending && !call.switchingDisplay &&
+    !call.privacyChanging && routeAllowed(call);
 }
 
 function suspendHostMotion(call, release = false) {
@@ -3318,7 +3363,7 @@ function adoptChannel(call, channel) {
         };
         const action = actionMap[event.type];
         const changesTopology = action !== 'query';
-        if (changesTopology && (call.changingVirtualTopology || call.switchingDisplay || call.promotingNativeCapture)) return;
+        if (changesTopology && (call.privacyActive || call.changingVirtualTopology || call.switchingDisplay || call.promotingNativeCapture)) return;
         if (changesTopology) {
           call.changingVirtualTopology = true;
           call.hostCursor?.stop();
@@ -3434,15 +3479,7 @@ function adoptChannel(call, channel) {
         openPreviewWindowForSlot(call, slot);
       }
     } else if (event.type === 'privacy-state' && call.role === 'controller') {
-      call.privacyActive = event.enabled === true;
-      if (call.privacyActive) {
-        stopViewerAnnotation(call, true);
-        clearPreviewControllerBinding(call);
-        closeAllPreviewWindows();
-      }
-      $('toggle-privacy').textContent = call.privacyActive ? '关闭防窥屏' : '开启防窥屏';
-      if (event.failed === true) notice('被控电脑未能切换防窥屏。');
-      refreshPreview(call);
+      if (data.length <= 96 && typeof event.enabled === 'boolean') showPrivacyState(call, event);
     } else if (event.type === 'secure-desktop-state' && call.role === 'controller') {
       if (data.length <= 96 && typeof event.locked === 'boolean') {
         const canSignIn = event.locked && event.canSignIn === true;
@@ -4873,21 +4910,6 @@ const events = {
         sendPreviewState(call, slot, 0, true);
       }
     }
-  },
-  'privacy-state': ({ id, enabled, failed }) => {
-    const call = current;
-    if (call?.id !== id || call.fileOnly || call.role !== 'host') return;
-    call.privacyActive = enabled === true;
-    if (call.privacyActive) {
-      stopHostAnnotation(call, true);
-      if (call.previewSlots?.some((slot) => slot.displayId)) {
-        void stopHostPreview(call);
-        for (const slot of call.previewSlots) sendPreviewState(call, slot, 0, true);
-      }
-    }
-    $('toggle-privacy').textContent = call.privacyActive ? '关闭防窥屏' : '开启防窥屏';
-    if (failed) notice('未能切换防窥屏。');
-    sendData(call, { type: 'privacy-state', enabled: call.privacyActive, failed: failed || undefined });
   },
   'secure-desktop-state': ({ id, locked }) => {
     const call = current;

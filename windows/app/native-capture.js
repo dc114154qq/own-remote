@@ -110,22 +110,24 @@ function frameTexture(value, size, lastSequence, lastTimestamp) {
   ntHandle.writeBigUInt64LE(BigInt('0x' + value.ntHandle));
   return {
     pixelFormat: 'bgra', codedSize: size, visibleRect: { x: 0, y: 0, ...size },
+    colorSpace: { primaries: 'bt709', transfer: 'srgb', matrix: 'rgb', range: 'full' },
     timestamp: value.timestampUs, handle: { ntHandle }
   };
 }
 
 function openNativeCapture({ binary, bounds, target, sharedTexture, available, failed, cursorChanged, bitmapReady, readbackFrame,
-  maxFps = defaultVideoFrameRate, start = spawn }) {
+  readbackOnHdr = false, maxFps = defaultVideoFrameRate, start = spawn }) {
   const size = { width: bounds.width, height: bounds.height };
   let frameRate = maxFps && qualityFrameRates.has(maxFps) ? maxFps : defaultVideoFrameRate;
   const args = ['--parent', String(process.pid),
     '--monitor-x', String(bounds.x + Math.floor(bounds.width / 2)),
     '--monitor-y', String(bounds.y + Math.floor(bounds.height / 2)), '--max-fps', String(frameRate)];
-  if (readbackFrame) args.push('--readback');
-  const child = start(binary, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  if (readbackFrame) args.push(readbackOnHdr ? '--readback-on-hdr' : '--readback');
+  const child = start(binary, args, { windowsHide: true, stdio: ['pipe', 'pipe', readbackFrame ? 'pipe' : 'ignore'] });
   let stopped = false;
   let ready = false;
   let sentFrame = false;
+  let readback = Boolean(readbackFrame) && !readbackOnHdr;
   let transferring = false;
   let pending;
   let partial = '';
@@ -133,6 +135,7 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
   let lastSequence = 0;
   let lastTimestamp = 0;
   let reading;
+  let readbackPixels;
   let readbackSequence = 0;
   let cursor;
   let displayColor = { hdrDisplay: false, bitsPerColor: 8 };
@@ -162,11 +165,15 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
     if (!stopped && !child.stdin.destroyed) child.stdin.write(`ack ${slot} ${sequence}\n`);
   }
 
-  function frameDelivered() {
-    sentFrame = true;
+  function waitForFrame() {
     clearTimeout(deadline);
     deadline = setTimeout(fail, 3000);
     deadline.unref();
+  }
+
+  function frameDelivered() {
+    sentFrame = true;
+    waitForFrame();
     firstFrame(true);
   }
 
@@ -240,24 +247,36 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
         bitsPerColor: Number.isInteger(value.bitsPerColor) && value.bitsPerColor >= 6 && value.bitsPerColor <= 16
           ? value.bitsPerColor : 8
       };
+      if (readbackOnHdr) {
+        readback = Boolean(readbackFrame && value.readback === true && value.hdrDisplay === true &&
+          size.width % 2 === 0 && size.height % 2 === 0);
+      }
       ready = true;
+      // Driver initialization and delivery of the first full I420 frame have separate budgets.
+      if (readback) waitForFrame();
       captureReady(true);
     }
-    else if (value?.type === 'frame' && !readbackFrame) queueFrame(value);
-    else if (ready && value?.type === 'readback' && readbackFrame) {
+    else if (value?.type === 'frame' && !readback) queueFrame(value);
+    else if (ready && value?.type === 'readback' && readback) {
       const { sequence, timestampUs } = value;
       if (!available() || readbackSequence || !Number.isSafeInteger(sequence) || sequence <= lastSequence ||
           !Number.isSafeInteger(timestampUs) || timestampUs <= lastTimestamp) return fail();
       lastSequence = sequence;
       lastTimestamp = timestampUs;
-      reading = { pixels: Buffer.allocUnsafeSlow(size.width * size.height * 3 / 2), offset: 0, sequence, timestampUs };
-    }
-    else if (ready && value?.type === 'cursor-bitmap') {
+      // The renderer acknowledges only after consuming the prior frame.
+      readbackPixels ??= Buffer.allocUnsafeSlow(size.width * size.height * 3 / 2);
+      reading = { pixels: readbackPixels, offset: 0, sequence, timestampUs };
+    } else if (ready && !readback) dispatchCursor(value);
+    else fail();
+  }
+
+  function dispatchCursor(value) {
+    if (value?.type === 'cursor-bitmap') {
       const bitmap = nativeCursorBitmap(value);
       if (!bitmap) return fail();
       if (available()) bitmapReady?.(bitmap);
     }
-    else if (ready && value?.type === 'cursor') {
+    else if (value?.type === 'cursor') {
       const sample = nativeCursor(value);
       if (!sample) return fail();
       if (sample.visible === cursor?.visible && sample.offScreen === cursor?.offScreen &&
@@ -290,27 +309,43 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
       const end = newline < 0 ? chunk.length : newline;
       if (partial.length + end - offset > maxLineLength) return fail();
       partial += chunk.toString('utf8', offset, end);
-      if (newline < 0) return;
+      if (newline < 0) break;
       const line = partial;
       partial = '';
       offset = newline + 1;
       dispatch(line);
     }
+    void transferPending();
   }
 
-  if (readbackFrame) child.stdout.on('data', readPackets);
-  else child.stdout.setEncoding('utf8').on('data', (chunk) => {
-    if (stopped) return;
-    const lines = (partial + chunk).split('\n');
-    partial = lines.pop();
-    if (partial.length > maxLineLength) return fail();
-    for (const line of lines) {
-      if (stopped) break;
-      if (line.length > maxLineLength) return fail();
-      dispatch(line);
-    }
-    void transferPending();
-  });
+  function readLines(stream, receive, drained) {
+    let remainder = '';
+    stream.setEncoding('utf8').on('data', (chunk) => {
+      if (stopped) return;
+      const lines = (remainder + chunk).split('\n');
+      remainder = lines.pop();
+      if (remainder.length > maxLineLength) return fail();
+      for (const line of lines) {
+        if (stopped) break;
+        if (line.length > maxLineLength) return fail();
+        receive(line);
+      }
+      drained?.();
+    });
+  }
+
+  if (readbackFrame) {
+    child.stdout.on('data', readPackets);
+    readLines(child.stderr, (line) => {
+      let value;
+      try { value = JSON.parse(line); } catch { return fail(); }
+      dispatchCursor(value);
+    });
+    child.stderr.on('error', fail);
+    child.stderr.once('end', fail);
+  } else {
+    readLines(child.stdout, dispatch, transferPending);
+  }
   child.stdout.on('error', fail);
   child.stdin.on('error', fail);
   child.once('error', fail);

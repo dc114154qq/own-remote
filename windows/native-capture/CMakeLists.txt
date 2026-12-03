@@ -5,11 +5,11 @@ if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use the MSVC x64 toolchain with Windows SDK 10.0.26100.0.")
 endif()
 
-add_executable(uu-native-capture main.cpp hdr-to-sdr.cpp yuv-readback.cpp)
+add_executable(uu-native-capture main.cpp hdr-encoder.cpp hdr-to-sdr.cpp yuv-readback.cpp)
 target_compile_features(uu-native-capture PRIVATE cxx_std_17)
 target_compile_definitions(uu-native-capture PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(uu-native-capture PRIVATE /W4 /EHsc)
-target_link_libraries(uu-native-capture PRIVATE d3d11 d3dcompiler dxgi windowsapp gdi32 user32 winmm)
+target_link_libraries(uu-native-capture PRIVATE d3d11 d3dcompiler dxgi windowsapp gdi32 user32 winmm mfplat mfuuid mf)
 set_property(TARGET uu-native-capture PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 enable_testing()
@@ -37,9 +37,22 @@ find_program(FXC_EXECUTABLE fxc.exe HINTS "${WINDOWS_SDK_ROOT}/bin/${CMAKE_VS_WI
 set(YUV_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/yuv-readback.hlsl")
 set(YUV_VERTEX "${CMAKE_CURRENT_BINARY_DIR}/yuv-readback-vertex.h")
 set(YUV_PIXEL "${CMAKE_CURRENT_BINARY_DIR}/yuv-readback-pixel.h")
-add_custom_command(OUTPUT "${YUV_VERTEX}" "${YUV_PIXEL}"
+set(YUV_HDR_PIXEL "${CMAKE_CURRENT_BINARY_DIR}/yuv-readback-hdr-pixel.h")
+add_custom_command(OUTPUT "${YUV_VERTEX}" "${YUV_PIXEL}" "${YUV_HDR_PIXEL}"
   COMMAND "${FXC_EXECUTABLE}" /nologo /T vs_4_0 /E Position /Fh "${YUV_VERTEX}" /Vn YuvVertexShader "${YUV_SHADER}"
   COMMAND "${FXC_EXECUTABLE}" /nologo /T ps_4_0 /E Convert /Fh "${YUV_PIXEL}" /Vn YuvPixelShader "${YUV_SHADER}"
+  COMMAND "${FXC_EXECUTABLE}" /nologo /T ps_4_0 /E ConvertHdr /Fh "${YUV_HDR_PIXEL}" /Vn YuvHdrPixelShader "${YUV_SHADER}"
   DEPENDS "${YUV_SHADER}" VERBATIM)
-target_sources(uu-native-capture PRIVATE "${YUV_VERTEX}" "${YUV_PIXEL}")
+add_custom_target(capture-yuv-shaders DEPENDS "${YUV_VERTEX}" "${YUV_PIXEL}" "${YUV_HDR_PIXEL}")
+add_dependencies(uu-native-capture capture-yuv-shaders)
 target_include_directories(uu-native-capture PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
+add_executable(capture-hdr-readback-test EXCLUDE_FROM_ALL yuv-readback.test.cpp yuv-readback.cpp)
+target_compile_features(capture-hdr-readback-test PRIVATE cxx_std_17)
+target_compile_definitions(capture-hdr-readback-test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(capture-hdr-readback-test PRIVATE /W4 /EHsc)
+target_link_libraries(capture-hdr-readback-test PRIVATE d3d11 windowsapp)
+target_include_directories(capture-hdr-readback-test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"
+  "${WINDOWS_SDK_ROOT}/Include/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/cppwinrt")
+add_dependencies(capture-hdr-readback-test capture-yuv-shaders)
+add_test(NAME capture-hdr-readback COMMAND capture-hdr-readback-test)

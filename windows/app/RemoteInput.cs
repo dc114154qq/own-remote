@@ -4,7 +4,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 
-internal static class RemoteInput
+internal static partial class RemoteInput
 {
     private const uint InputMouse = 0;
     private const uint InputKeyboard = 1;
@@ -668,6 +668,25 @@ internal static class RemoteInput
 
     private static void Main(string[] args)
     {
+#if REMOTE_VIRTUAL_DISPLAY
+        if (args.Length == 1 && args[0] == "--privacy-curtain")
+        {
+            Environment.ExitCode = RemotePrivacyCurtain.Run();
+            return;
+        }
+#endif
+#if REMOTE_ADMIN_MOUSE
+        if (args.Length == 1 && args[0] == "--admin-mouse-bridge")
+        {
+            Environment.ExitCode = RunAdminMouseBridge();
+            return;
+        }
+        if (args.Length == 4 && args[0] == "--admin-mouse-worker")
+        {
+            Environment.ExitCode = RunAdminMouseWorker(args[1], args[2], args[3]);
+            return;
+        }
+#endif
 #if REMOTE_OUTPUT_MUTE
         if (args.Length == 1 && args[0] == "--output-mute")
         {
@@ -714,21 +733,6 @@ internal static class RemoteInput
             Environment.ExitCode = RemoteVirtualDisplay.RunProbe();
             return;
         }
-        if (args.Length == 1 && args[0] == "--privacy-display")
-        {
-            Environment.ExitCode = RemoteVirtualDisplay.RunPrivacyDisplayGuardian();
-            return;
-        }
-        if (args.Length == 1 && args[0] == "--privacy-display-bridge")
-        {
-            Environment.ExitCode = RemoteVirtualDisplay.RunPrivacyDisplayBridge();
-            return;
-        }
-        if (args.Length == 4 && args[0] == "--privacy-display-elevated")
-        {
-            Environment.ExitCode = RemoteVirtualDisplay.RunElevatedPrivacyDisplay(args[1], args[2], args[3]);
-            return;
-        }
         if (args.Length == 1 && args[0] == "--virtual-display")
         {
             Environment.ExitCode = RemoteVirtualDisplay.RunGuardian();
@@ -760,6 +764,11 @@ internal static class RemoteInput
         }
 #endif
         if (args.Length != 0) return;
+        RunInputLoop(Console.In, Handle);
+    }
+
+    private static void RunInputLoop(System.IO.TextReader input, Action<string> dispatch)
+    {
         try
         {
 #if !REMOTE_INPUT_TEST
@@ -773,10 +782,10 @@ internal static class RemoteInput
             }
 #endif
             string command;
-            while ((command = Console.ReadLine()) != null)
+            while ((command = input.ReadLine()) != null)
             {
                 if (command.Length > 6000) continue;
-                try { Handle(command); }
+                try { dispatch(command); }
                 catch (FormatException) { }
                 catch (OverflowException) { }
             }

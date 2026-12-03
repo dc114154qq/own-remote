@@ -18,7 +18,7 @@ function identity() {
   return { key: pair.privateKey, id: pair.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url') };
 }
 
-function fixture(nativeWorker, privacy) {
+function fixture(nativeWorker) {
   const host = identity();
   const viewer = identity();
   const handlers = new Map();
@@ -26,10 +26,11 @@ function fixture(nativeWorker, privacy) {
   const outgoing = [];
   const writtenInput = [];
   let inputStarts = 0;
-  let displayIds = ['101', '202'];
+  const displayIds = ['101', '202'];
   const confirmations = [];
   let saved;
   let consentCount = 0;
+  let curtain;
   const win = {
     isDestroyed: () => false, isFocused: () => true, flashFrame() {},
     webContents: { mainFrame: {}, setBackgroundThrottling() {}, send(_channel, event) { events.push(event); } }
@@ -51,7 +52,6 @@ function fixture(nativeWorker, privacy) {
     dipToScreenRect: (_window, bounds) => bounds }
   };
   const data = { host, viewer, win, outgoing };
-  if (privacy) privacy.updateDisplays = (ids) => { displayIds = ids; };
   const script = new vm.Script(source + `
     win = data.win;
     win.webContents.mainFrame.url = DISPLAY_URI;
@@ -82,8 +82,8 @@ function fixture(nativeWorker, privacy) {
     data.canInput = (id, allowSecureAttention) => canHostInput(id, allowSecureAttention);
     data.bootProfileProjection = bootProfileProjection;
     data.setVirtualDisplayAllowed = (allowed) => { profile.virtualDisplayAllowed = allowed; };
+    data.setPrivacy = (settings) => { profile.privacySettings = settings; };
     data.privacyEnabled = () => privacyScreen?.enabled === true;
-    data.privacyDisplayMetricsAllowed = (id) => privacyDisplayMetricsMayChange(active, { id });
     data.approveCapture = (display) => {
       active.switchCapture = { display, expires: performance.now() + 1000 };
     };
@@ -103,6 +103,16 @@ function fixture(nativeWorker, privacy) {
         ...require(name),
         spawn(file, args) {
           assert.equal(path.basename(file), 'RemoteInput.exe');
+          if (args[0] === '--privacy-curtain') {
+            const child = new EventEmitter();
+            child.exitCode = child.signalCode = null;
+            child.stdout = Object.assign(new EventEmitter(), { setEncoding() {} });
+            child.stdin = Object.assign(new EventEmitter(), { end() { child.kill(); } });
+            child.kill = () => { child.exitCode = 0; child.emit('close', 0); };
+            curtain = child;
+            queueMicrotask(() => child.stdout.emit('data', 'ready\n'));
+            return child;
+          }
           assert.deepEqual([...args], []);
           inputStarts++;
           const child = new EventEmitter();
@@ -117,48 +127,6 @@ function fixture(nativeWorker, privacy) {
       if (name === 'node:fs') return { existsSync: () => Boolean(nativeWorker),
         writeFileSync: (_target, value) => { saved = JSON.parse(value); }, renameSync() {} };
       if (name === './native-capture' && nativeWorker) return { openNativeCapture: nativeWorker };
-      if (name === './virtual-display' && privacy) return {
-        ...require(path.join(appDir, 'virtual-display')),
-        probeVirtualDisplayDriver: async () => ({ driverInstalled: privacy.installed, maxSlots: 4, monitors: [] }),
-        openVirtualDisplayGuardian(_helper, forPrivacy) {
-          privacy.usesSignedDriver = forPrivacy === true;
-          let close;
-          const closed = new Promise((resolve) => { close = resolve; });
-          return {
-            closed,
-            query: async () => forPrivacy && !privacy.signedDriver && !privacy.installed
-              ? { ok: false, error: 'driver' }
-              : { ok: true, state: { superTakeover: displayIds[0] === '303' } },
-            async preparePrivacy() {
-              privacy.updateDisplays(['101', '202', '303']);
-              return { ok: true, state: { superTakeover: false } };
-            },
-            async isolatePrivacy() {
-              privacy.updateDisplays(['303']);
-              return { ok: true, state: { superTakeover: true } };
-            },
-            async restorePrivacy() {
-              privacy.updateDisplays(['101', '202']);
-              return { ok: true, state: { superTakeover: false } };
-            },
-            async superEnter(slot, width, height, hz, takeover) {
-              assert.deepEqual([slot, width, height, hz, takeover], [0, 1920, 1080, 60, true]);
-              privacy.updateDisplays(['303']);
-              return { ok: true, state: { superTakeover: true } };
-            },
-            async superExit(slot) {
-              assert.equal(slot, 0);
-              privacy.updateDisplays(['101', '202']);
-              return { ok: true, state: { superTakeover: false } };
-            },
-            stop() {
-              privacy.updateDisplays(['101', '202']);
-              privacy.stopped = true;
-              close();
-            }
-          };
-        }
-      };
       if (name === './file-transfer') return { FileTransfer: class { async close() {} } };
       return name.startsWith('.') ? require(path.resolve(appDir, name)) : require(name);
     },
@@ -182,7 +150,7 @@ function fixture(nativeWorker, privacy) {
     const message = outgoing.findLast(({ message }) => message?.kind === 'close')?.message;
     return message && { id: message.session, ...JSON.parse(Buffer.from(message.body, 'base64url')) };
   };
-  return { ...data, ipc, events, offer, peerSignal, lastClose, confirmations,
+  return { ...data, ipc, events, offer, peerSignal, lastClose, confirmations, curtain: () => curtain,
     consentCount: () => consentCount, saved: () => saved, writtenInput, inputStarts: () => inputStarts };
 }
 
@@ -198,93 +166,29 @@ test('registered devices host on the primary screen by default and a saved stop 
   assert.equal(f.startupHosting('Fixture', f.saved().startupDisplay), undefined);
 });
 
-test('physical-screen privacy commits only after capture switches and then permits the same session to click', async () => {
-  const native = { installed: false, signedDriver: true };
-  const f = fixture(undefined, native);
+test('default ordinary privacy opens before the trusted offer and preserves the capture and input', async () => {
+  const f = fixture();
   f.trustController(['view', 'input']);
-  f.setVirtualDisplayAllowed(true);
+  f.setPrivacy({ autoStart: true, mode: 'enhanced' });
   const id = await f.offer({ preferredDisplay: '202' });
-  assert.equal(await f.ipc('remote:established', id), true);
-  const toggle = (enabled) => f.ipc('remote:privacy', { id, enabled, remotely: true });
-  const switchDisplay = (display) => {
-    f.approveCapture(display);
-    return f.ipc('remote:switch-display', { id, display });
-  };
-  const finish = () => f.ipc('remote:privacy-finish', { id, switched: true });
-  const click = () => f.ipc('remote:input', { id, event: { type: 'button', button: 0, down: true, x: 0.25, y: 0.25 } });
-
-  assert.equal((await toggle(true)).display, '303');
-  assert.equal(native.usesSignedDriver, true);
-  assert.equal(f.privacyEnabled(), false);
-  assert.equal(click(), false);
-  assert.equal(switchDisplay('303').current, '303');
-  assert.equal((await finish()).enabled, true);
+  const offer = f.events.find((event) => event.type === 'host-offer' && event.id === id);
+  assert.equal(offer.privacyActive, true);
+  assert.equal(offer.display, '202');
   assert.equal(f.privacyEnabled(), true);
-  assert.equal(f.privacyDisplayMetricsAllowed('303'), true);
-  assert.equal(f.privacyDisplayMetricsAllowed('202'), false);
-  assert.equal(f.state().active.id, id);
-  assert.equal(click(), true);
-  assert.match(f.writtenInput.at(-1), /^button\|0\|1\|479\|269\n$/);
-  assert.equal(f.saved(), undefined, 'the temporary monitor is not saved as a preferred screen');
-
-  assert.equal((await toggle(false)).display, '202');
-  assert.equal(click(), false);
-  assert.equal(switchDisplay('202').current, '202');
-  assert.equal((await finish()).enabled, false);
-  assert.equal(f.privacyDisplayMetricsAllowed('202'), true);
-  assert.equal(f.privacyDisplayMetricsAllowed('303'), false);
-  assert.equal(native.stopped, true);
-  assert.equal(click(), true);
-  assert.match(f.writtenInput.at(-1), /^button\|0\|1\|2399\|269\n$/);
-  assert.equal(f.state().active.id, id);
-  f.close();
-});
-
-test('privacy requires local permission and a driver, and leaves input on the original desktop on rejection', async () => {
-  const native = { installed: false };
-  const f = fixture(undefined, native);
-  f.trustController(['view', 'input']);
-  const id = await f.offer();
-  assert.equal(await f.ipc('remote:established', id), true);
-  const request = { id, enabled: true, remotely: true };
-  assert.equal((await f.ipc('remote:privacy', request)).error, 'permission');
-  f.setVirtualDisplayAllowed(true);
-  assert.equal((await f.ipc('remote:privacy', request)).error, 'driver');
-
-  assert.equal(f.ipc('remote:view-only', { id, enabled: true }), true);
-  assert.equal((await f.ipc('remote:privacy', request)).error, 'permission');
-  assert.equal(f.ipc('remote:view-only', { id, enabled: false }), true);
-  assert.equal(f.privacyEnabled(), false);
+  assert.equal(f.ipc('remote:established', id), true);
+  const worker = { stop: () => assert.fail('ordinary privacy must keep the capture track') };
+  f.attachCapture(randomUUID(), worker);
   assert.equal(f.ipc('remote:input', { id, event: { type: 'move', x: 0.3, y: 0.3 } }), true);
-  assert.equal(native.stopped, true);
+  assert.equal((await f.ipc('remote:privacy', { id, enabled: false, remotely: true })).enabled, false);
+  assert.equal(f.curtain().exitCode, 0);
+  assert.equal(f.state().active.nativeCapture.worker, worker);
+  f.attachCapture(randomUUID(), { stop() {} });
   f.close();
-});
-
-test('a failed privacy switch restores capture in the same room, and disconnect closes the native lease', async () => {
-  for (const disconnect of [false, true]) {
-    const native = { installed: true };
-    const f = fixture(undefined, native);
-    f.trustController(['view', 'input']);
-    f.setVirtualDisplayAllowed(true);
-    const id = await f.offer();
-    assert.equal(await f.ipc('remote:established', id), true);
-    assert.equal((await f.ipc('remote:privacy', { id, enabled: true, remotely: true })).display, '303');
-    if (!disconnect) {
-      const route = await f.ipc('remote:privacy-finish', { id, switched: false });
-      assert.equal(route.display, '101');
-      f.approveCapture(route.display);
-      assert.equal(f.ipc('remote:switch-display', { id, display: route.display }).current, '101');
-      const state = await f.ipc('remote:privacy-finish', { id, switched: true });
-      assert.equal(state.enabled, false);
-      assert.equal(state.error, 'capture');
-      assert.equal(f.state().active.id, id);
-    }
-    f.close();
-    assert.equal(native.stopped, true);
-    assert.equal(f.state().active, undefined);
-    assert.equal(f.privacyEnabled(), false);
-    assert.equal(await f.ipc('remote:privacy-finish', { id, switched: true }), undefined);
-  }
+  await f.offer();
+  assert.equal(f.privacyEnabled(), true);
+  f.curtain().kill();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.state().active, undefined);
 });
 
 test('Windows lock retains an established session and suspends host access until local unlock', async () => {

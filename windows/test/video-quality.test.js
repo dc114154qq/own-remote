@@ -132,6 +132,7 @@ test('remembered encoding limits apply before the signed answer and a refused pr
     const stream = { getTracks: () => [track], getVideoTracks: () => [track], getAudioTracks: () => [] };
     let params = { encodings: [{}] };
     let hasLocalDescription = false;
+    let codecPreferenceUpdates = 0;
     const sender = {
       track,
       getParameters: () => mode === 'after-description' && !hasLocalDescription ? { encodings: [] } : structuredClone(params),
@@ -161,7 +162,7 @@ test('remembered encoding limits apply before the signed answer and a refused pr
       noteDescriptionCandidates() {},
       acquireCapture: async () => stream,
       flushIncoming: async () => {},
-      preferHardwareVideoCodecs() {},
+      preferHardwareVideoCodecs() { codecPreferenceUpdates++; },
       watchHostVideoTrack() {},
       maxPreviewSlots: 4,
       tuneVideoSdp: (sdp) => sdp,
@@ -197,6 +198,12 @@ test('remembered encoding limits apply before the signed answer and a refused pr
     assert.equal(params.encodings[0].maxFramerate, 60);
     assert.equal(await setHostEncoding(call, standard), true);
     assert.equal(events.at(-1)[0], 'publish');
+    const sdrPreferenceUpdates = codecPreferenceUpdates;
+    const sdrEncodingUpdates = events.length;
+    assert.equal(await setHostEncoding(call, { ...standard, hdr: true }), true);
+    assert.equal(track.contentHint, 'motion');
+    assert.equal(codecPreferenceUpdates, sdrPreferenceUpdates);
+    assert.equal(events.length, sdrEncodingUpdates);
     assert.equal(await setHostEncoding(call, { width: 1280, height: 720, fps: 60, bitrateKbps: 0, preset: 'general' }), true);
     assert.equal(params.encodings[0].scaleResolutionDownBy, 1.5);
     assert.equal(params.encodings[0].maxFramerate, 60);

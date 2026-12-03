@@ -68,6 +68,10 @@ run('cmake.exe', ['-S', path.join(__dirname, 'native-capture'), '-B', nativeBuil
   '-G', 'Visual Studio 17 2022', '-A', 'x64']);
 run('cmake.exe', ['--build', nativeBuild, '--config', 'Release']);
 fs.copyFileSync(nativeCapture, path.join(resources, 'uu-native-capture.exe'));
+const hdrMedia = path.join(nativeBuild, 'Release', 'uu-hdr-media.exe');
+run('go.exe', ['-C', path.join(__dirname, 'boot-host'), 'build', '-trimpath', '-buildvcs=false',
+  '-ldflags=-s -w', '-o', hdrMedia, './cmd/hdr-media']);
+fs.copyFileSync(hdrMedia, path.join(resources, 'uu-hdr-media.exe'));
 if (fs.existsSync(path.join(build, 'uu-remote-service.exe'))) {
   fs.copyFileSync(path.join(build, 'uu-remote-service.exe'), path.join(resources, 'uu-remote-service.exe'));
   const credentialBuild = path.join(build, 'credential-provider');
@@ -83,8 +87,9 @@ if (fs.existsSync(path.join(__dirname, 'install-service.ps1'))) {
   fs.copyFileSync(path.join(__dirname, 'install-service.ps1'), path.join(root, 'install-service.ps1'));
 }
 for (const csFile of [
-  'RemoteInput.cs', 'RemoteAppLaunch.cs', 'RemoteDisplayModes.cs', 'RemoteOutputMute.cs',
-  'RemoteVirtualDisplay.cs', 'RemotePrivacyDisplay.cs', 'RemoteGamepad.cs', 'RemoteDiskMount.cs', 'RemoteServiceHost.cs', 'WindowsSignIn.cs',
+  'RemoteInput.cs', 'RemoteAdminMouse.cs', 'RemoteAppLaunch.cs', 'RemoteDisplayModes.cs', 'RemoteOutputMute.cs',
+  'RemoteVirtualDisplay.cs', 'RemotePrivacyCurtain.cs',
+  'RemoteGamepad.cs', 'RemoteDiskMount.cs', 'RemoteServiceHost.cs', 'WindowsSignIn.cs',
   'RemoteCli.cs', 'RemoteCliBridge.cs'
 ]) {
   const full = path.join(packageDirectory, 'app', csFile);

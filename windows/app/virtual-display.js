@@ -48,7 +48,7 @@ function probeVirtualDisplayDriver(helperPath) {
   });
 }
 
-function openVirtualDisplayGuardian(helperPath, privacy = false, elevate = false) {
+function openVirtualDisplayGuardian(helperPath) {
   if (process.env.UU_QA_DIR) {
     const monitors = new Map();
     let superTakeover = false;
@@ -79,8 +79,7 @@ function openVirtualDisplayGuardian(helperPath, privacy = false, elevate = false
     };
   }
 
-  const mode = elevate ? '--privacy-display-bridge' : privacy ? '--privacy-display' : '--virtual-display';
-  const child = spawn(helperPath, [mode], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: true });
+  const child = spawn(helperPath, ['--virtual-display'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, detached: true });
   let stopped = false;
   let buffer = '';
   let queue = Promise.resolve();
@@ -132,9 +131,6 @@ function openVirtualDisplayGuardian(helperPath, privacy = false, elevate = false
 
   return {
     query: (timeout) => send('query', timeout),
-    preparePrivacy: (width, height) => send(`privacy-prepare ${width} ${height}`, 12_000),
-    isolatePrivacy: () => send('privacy-isolate', 12_000),
-    restorePrivacy: () => send('privacy-restore', 10_000),
     create: (slot, width, height, hz, extend = true) => send(`create ${slot} ${width} ${height} ${hz} ${extend ? 1 : 0}`),
     remove: (slot) => send(`remove ${slot}`),
     superEnter: (slot, width, height, hz, takeover) => send(`super-enter ${slot} ${width} ${height} ${hz} ${takeover ? 1 : 0}`, 12_000),

@@ -193,7 +193,7 @@ function inspectColorNegotiation(quality, codecInfo, { captureHdr = false, hdrDi
     if (hdrDisplay === false) {
       reasons.push(`HDR 未激活（被控显示器当前未开启 Windows HDR，为 ${bitsPerColor || 8}-bit SDR）`);
     } else if (hdrDisplay === true) {
-      reasons.push(`HDR 已降级为 8-bit SDR（检测到 ${bitsPerColor || 10}-bit HDR 显示器，桌面采集当前为 8-bit BGRA）`);
+      reasons.push(`当前显示 8-bit SDR（检测到 ${bitsPerColor || 10}-bit HDR 显示器，HDR 播放链路尚未就绪）`);
     } else {
       reasons.push(supports10Bit && !captureHdr
         ? `HDR 已降级为 8-bit SDR（${codec || '高色深编码'}已优选，桌面采集链路当前为 8-bit BGRA）`

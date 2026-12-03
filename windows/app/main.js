@@ -38,6 +38,7 @@ const { validVirtualMonitorSpec, canAddVirtualMonitor, probeVirtualDisplayDriver
 const { probeGamepadDriver, parseGamepadFrame, isNewGamepadSequence, openGamepadGuardian } = require('./gamepad');
 const { probeDiskMount, createDiskMountSession } = require('./disk-mount');
 const { openNativeCapture } = require('./native-capture');
+const { startHdrMedia } = require('./hdr-media');
 const { mergeWebRtcFieldTrials } = require('./webrtc-field-trials');
 
 protocol.registerSchemesAsPrivileged([{ scheme: remoteMediaScheme, privileges: { standard: true, secure: true, stream: true } }]);
@@ -68,9 +69,7 @@ let bossShortcutAccelerator = null;
 let hostDropWindow;
 let tray;
 let privacyScreen;
-let privacyDriver;
-let privacyDriverStarting = false;
-let privacyDriverRestoring;
+let privacyCurtainClosing;
 let hostOutputMute;
 let hostGamepad;
 let virtualDisplayGuardian;
@@ -491,47 +490,14 @@ function disablePrivacyScreen() {
   const owner = privacyScreen;
   if (!owner) return;
   privacyScreen = undefined;
-  clearTimeout(owner.deadline);
-  owner.session.virtualTopologyChanging = false;
   if (owner.shortcut) {
     try { globalShortcut.unregister('CommandOrControl+Alt+Shift+P'); } catch {}
   }
   if (owner.outputMute && owner.outputMute === hostOutputMute) releaseHostOutputMute(owner.session);
-  const guardian = owner.guardian;
-  if (!guardian) return;
-  let restored;
-  if (guardian === privacyDriver && !stopping) {
-    restored = guardian.superExit(0).then((result) => {
-      if (result?.ok) return;
-      guardian.stop();
-      return guardian.closed;
-    });
-  } else {
-    guardian.stop();
-    restored = guardian.closed;
-  }
-  privacyDriverRestoring = restored.finally(() => { privacyDriverRestoring = undefined; });
-  return privacyDriverRestoring;
-}
-
-async function authorizePrivacyDriver() {
-  if (privacyDriver) return { ok: true };
-  if (privacyDriverStarting || active) return { ok: false, error: 'busy' };
-  privacyDriverStarting = true;
-  const guardian = openVirtualDisplayGuardian(inputHelperPath(), true, true);
-  try {
-    const result = await guardian.query(45_000);
-    if (result?.ok && !stopping) {
-      privacyDriver = guardian;
-      void guardian.closed.then(() => {
-        if (privacyDriver === guardian) privacyDriver = undefined;
-        if (privacyScreen?.guardian === guardian && !privacyScreen.phase) privacyTopologyFailed(privacyScreen);
-      });
-      return { ok: true };
-    }
-    guardian.stop();
-    return { ok: false, error: result?.error || 'driver-access' };
-  } finally { privacyDriverStarting = false; }
+  if (!owner.curtain) return;
+  owner.curtain.stop();
+  privacyCurtainClosing = owner.curtain.closed.finally(() => { privacyCurtainClosing = undefined; });
+  return privacyCurtainClosing;
 }
 
 function canShareScreen(session = active, maintainCapture = false) {
@@ -549,6 +515,14 @@ function stopSessionCapture(session, failed = false) {
     win.webContents.send('remote:native-capture-failed', capture.target.token);
     if (failed) announce('native-capture-failed', { id: session.id, token: capture.target.token });
   }
+}
+
+function stopSessionHdrMedia(session, report = false) {
+  const media = session?.hdrMedia;
+  if (!media) return;
+  session.hdrMedia = undefined;
+  media.worker?.stop();
+  if (report) announce('hdr-media-ended', { id: session.id, request: media.request });
 }
 
 function canMuteHostOutput(session) {
@@ -982,185 +956,126 @@ function findDisplay(id) {
   return screen.getAllDisplays().find((display) => String(display.id) === id);
 }
 
-async function waitForPrivacyDisplay(owner, entering) {
-  const deadline = performance.now() + 3500;
-  while (privacyScreen === owner && performance.now() < deadline) {
-    const displays = screen.getAllDisplays();
-    if (entering) {
-      if (displays.length === 1 && !owner.previous.has(String(displays[0].id))) return String(displays[0].id);
-    } else {
-      const target = displays.find((display) => String(display.id) === owner.previousDisplay) ??
-        displays.find((display) => owner.previous.has(String(display.id)));
-      if (target) return String(target.id);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-}
-
-function privacyDisplayMetricsMayChange(session, display) {
-  const id = String(display.id);
-  const restored = session.privacyDisplayRestored;
-  if (restored?.display === id && restored.until > performance.now() && findDisplay(id)) return true;
-  if (privacyScreen?.session !== session || !privacyScreen.enabled || privacyScreen.target !== id) return false;
-  const current = screen.getAllDisplays();
-  return current.length === 1 && String(current[0].id) === id;
-}
-
 function privacyState(enabled, error) {
   return { enabled, ...(error ? { failed: true, error } : {}) };
 }
 
-function privacyTopologyFailed(owner) {
-  if (privacyScreen === owner) closeSession('防窥切换未能确认画面，已结束连接，正在恢复本机显示。', true);
+function privacySettings(value) {
+  return { autoMute: value?.autoMute === true, autoStart: value?.autoStart === true };
 }
 
-async function recoverPrivacyCapture(owner) {
-  if (privacyScreen !== owner) return null;
-  if (owner.phase === 'recover') {
-    privacyTopologyFailed(owner);
-    return null;
-  }
-  owner.phase = 'recover';
-  clearTimeout(owner.deadline);
-  owner.deadline = setTimeout(() => privacyTopologyFailed(owner), 15_000);
-  stopSessionCapture(owner.session);
-  // Restore the physical outputs before recovering capture. Detaching the now inactive
-  // virtual monitor can wait until the original track is live again.
-  if (!(await owner.guardian?.restorePrivacy())?.ok) {
-    owner.guardian?.stop();
-    await owner.guardian?.closed;
-  }
-  const display = await waitForPrivacyDisplay(owner, false);
-  if (privacyScreen !== owner) return null;
-  if (!display) {
-    privacyTopologyFailed(owner);
-    return null;
-  }
-  owner.target = display;
-  app.emit('uu-invalidate-desktop-sources', false);
-  return { display };
+function registerPrivacyShortcut(owner) {
+  if (process.env.UU_QA_DIR) return true;
+  owner.shortcut = globalShortcut.register('CommandOrControl+Alt+Shift+P', () => {
+    if (privacyScreen === owner) closeSession('已从本机结束防窥连接。', true);
+  });
+  return owner.shortcut;
 }
 
-async function beginPrivacyChange(session, enabled, remotely) {
-  const current = privacyScreen;
-  if (current?.phase || Boolean(current?.enabled) === enabled) return privacyState(Boolean(current?.enabled));
-  if (enabled && (!session.established || session.restartPending || session.secureDesktop || clientLocked() ||
-      clientLockPrompt || session.virtualTopologyChanging || session.captureRequest?.expires > performance.now() ||
-      session.switchCapture?.expires > performance.now() ||
-      privacyDriverRestoring || superScreenSlot !== null || wirelessDisplaySlot !== null || displayModeOwner)) return privacyState(false, 'busy');
-  if (enabled && remotely && (profile.virtualDisplayAllowed !== true ||
-      !profile.trustedControllers[session.peer]?.permissions?.includes('input'))) return privacyState(false, 'permission');
-
-  let owner = current;
-  if (enabled) {
-    const previousDisplay = findDisplay(session.screen);
-    if (!previousDisplay) return privacyState(false, 'busy');
-    owner = { session, enabled: false, previousDisplay: session.screen,
-      previous: new Set(screen.getAllDisplays().map((display) => String(display.id))) };
-    privacyScreen = owner;
-  }
-  owner.phase = enabled ? 'enter' : 'exit';
-  session.virtualTopologyChanging = true;
-  owner.deadline = setTimeout(() => privacyTopologyFailed(owner), 32_000);
-  closeHostInk(session, true);
-  revokePreviewInput(session, true);
-  if (inputHelper?.stdin.writable) writeInputCommands(['release']);
-
-  const owns = () => privacyScreen === owner && canShareScreen(session);
-  if (!owns()) return null;
-  try {
-    if (enabled) {
-      const previousDisplay = findDisplay(owner.previousDisplay);
-      if (!previousDisplay) {
-        disablePrivacyScreen();
-        return privacyState(false, 'busy');
-      }
-      if (!process.env.UU_QA_DIR) {
-        owner.shortcut = globalShortcut.register('CommandOrControl+Alt+Shift+P', () => {
-          if (privacyScreen === owner) closeSession('已从本机结束防窥连接。', true);
-        });
-        if (!owner.shortcut) {
-          disablePrivacyScreen();
-          return privacyState(false, 'shortcut');
-        }
-      }
-      const guardian = privacyDriver ?? openVirtualDisplayGuardian(inputHelperPath(), true);
-      owner.guardian = guardian;
-      const connection = await guardian.query();
-      if (!owns()) return null;
-      if (!connection?.ok) {
-        disablePrivacyScreen();
-        return privacyState(false, connection?.error === 'driver' ? 'driver' : 'driver-access');
-      }
-      if (guardian !== privacyDriver) void guardian.closed.then(() => {
-        if (!owner.phase) privacyTopologyFailed(owner);
-      });
-      const { width, height } = modeGeometry(previousDisplay);
-      const prepared = await guardian.preparePrivacy(width - width % 2, height - height % 2);
-      if (!owns()) return null;
-      if (prepared?.ok === false && ['busy', 'driver-mode'].includes(prepared.error)) {
-        disablePrivacyScreen();
-        return privacyState(false, prepared.error);
-      }
-      if (!prepared?.ok) return recoverPrivacyCapture(owner);
-      stopSessionCapture(session, true);
-      const isolated = await guardian.isolatePrivacy();
-      if (!owns()) return null;
-      if (!isolated?.ok || isolated.state?.superTakeover !== true) return recoverPrivacyCapture(owner);
-    } else {
-      stopSessionCapture(session, true);
-      const result = await owner.guardian.restorePrivacy();
-      if (!owns()) return null;
-      if (!result?.ok || result.state?.superTakeover !== false) throw Error('无法恢复原显示配置。');
-    }
-    owner.target = await waitForPrivacyDisplay(owner, enabled);
-    if (!owns()) return null;
-    if (!owner.target) throw Error('未找到切换后的显示器。');
-    app.emit('uu-invalidate-desktop-sources', false);
-    return { display: owner.target };
-  } catch {
-    return recoverPrivacyCapture(owner);
-  }
+function openPrivacyCurtain() {
+  const child = spawn(inputHelperPath(), ['--privacy-curtain'], {
+    windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']
+  });
+  let stopped = false;
+  let killTimer;
+  let complete;
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  const ready = new Promise((resolve) => { complete = resolve; });
+  const timer = setTimeout(() => complete(false), 1500);
+  let response = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    response += chunk;
+    if (response.includes('\n') || response.length > 16) complete(response.trim() === 'ready');
+  });
+  child.stdin.on('error', () => complete(false));
+  child.on('error', () => complete(false));
+  void closed.then(() => { clearTimeout(killTimer); complete(false); });
+  void ready.then(() => clearTimeout(timer));
+  return { ready, closed, stop() {
+    if (stopped || child.exitCode !== null || child.signalCode !== null) return;
+    stopped = true;
+    child.stdin.end();
+    killTimer = setTimeout(() => child.kill(), 750);
+  } };
 }
 
-async function finishPrivacyChange(session, switched) {
-  const owner = privacyScreen;
-  if (!owner?.phase || !owner.target || owner.session !== session) return null;
-  const entering = owner.phase === 'enter';
-  if (!switched || session.screen !== owner.target || !findDisplay(owner.target) ||
-      (entering && screen.getAllDisplays().length !== 1)) {
-    return recoverPrivacyCapture(owner);
-  }
-  if (!entering) {
-    const recovering = owner.phase === 'recover';
-    session.privacyDisplayRestored = { display: owner.target, until: performance.now() + 4000 };
-    disablePrivacyScreen();
-    return privacyState(false, recovering ? 'capture' : undefined);
-  }
-  const confirmed = await owner.guardian.query();
-  if (privacyScreen !== owner) return null;
-  if (!confirmed?.ok || confirmed.state?.superTakeover !== true ||
-      !findDisplay(owner.target) || screen.getAllDisplays().length !== 1) {
-    return recoverPrivacyCapture(owner);
-  }
-  clearTimeout(owner.deadline);
-  owner.phase = undefined;
-  session.virtualTopologyChanging = false;
-  owner.enabled = true;
-  if (profile.privacySettings?.autoMute === true && !hostOutputMute && profile.hostOutputMuteAllowed === true) {
+function applyPrivacyAutoMute(owner) {
+  const session = owner.session;
+  if (canMuteHostOutput(session) && profile.privacySettings?.autoMute === true && !hostOutputMute) {
     session.hostOutputMuteRenewed = performance.now();
     void setHostOutputMute({ id: session.id, muted: true, remote: false, audioWasPresent: false }).catch(() => {});
     owner.outputMute = hostOutputMute;
   }
-  return privacyState(true);
+}
+
+async function enableStandardPrivacy(session) {
+  if (privacyScreen || !canShareScreen(session) || session.secureDesktop || clientLocked() || clientLockPrompt) {
+    return privacyState(Boolean(privacyScreen?.enabled), 'busy');
+  }
+  const owner = { session, enabled: false };
+  privacyScreen = owner;
+  try {
+    if (!registerPrivacyShortcut(owner)) {
+      disablePrivacyScreen();
+      return privacyState(false, 'shortcut');
+    }
+    if (privacyCurtainClosing) await privacyCurtainClosing;
+    if (privacyScreen !== owner || !canShareScreen(session)) return null;
+    const curtain = openPrivacyCurtain();
+    owner.curtain = curtain;
+    void curtain.closed.then(() => {
+      if (privacyScreen === owner && owner.enabled) {
+        closeSession('防窥遮挡已结束，远程会话已断开。', true);
+      }
+    });
+    if (await curtain.ready && privacyScreen === owner && canShareScreen(session)) {
+      owner.enabled = true;
+      applyPrivacyAutoMute(owner);
+      return privacyState(true);
+    }
+  } catch { /* Clean up a partially opened curtain before reporting the failure. */ }
+  if (privacyScreen !== owner) return null;
+  await disablePrivacyScreen();
+  return privacyState(false, 'curtain');
+}
+
+async function applyDefaultPrivacy(session) {
+  const trusted = profile.trustedControllers[session.peer]?.permissions;
+  if (profile.privacySettings?.autoStart !== true || !canShareScreen(session) || session.secureDesktop ||
+      !trusted || !session.permission.every((permission) => trusted.includes(permission))) return true;
+  if ((await enableStandardPrivacy(session))?.enabled) return true;
+  if (active === session) closeSession('默认防窥未能开启，远程会话已断开。', true);
+  return false;
+}
+
+async function beginPrivacyChange(session, enabled, remotely) {
+  const current = privacyScreen;
+  if (current && !current.enabled) return privacyState(false, 'busy');
+  if (Boolean(current?.enabled) === enabled) return privacyState(enabled);
+  if (!enabled) {
+    await disablePrivacyScreen();
+    return privacyState(false);
+  }
+  if (remotely && !profile.trustedControllers[session.peer]?.permissions?.includes('input'))
+    return privacyState(false, 'permission');
+  if (!session.established || session.restartPending || session.virtualTopologyChanging ||
+      superScreenSlot !== null || wirelessDisplaySlot !== null) return privacyState(false, 'busy');
+  return enableStandardPrivacy(session);
 }
 
 function updateTrayMenu() {
   if (!tray) return;
+  const elevatedMouse = inputHelper?.adminMouse === true;
   tray.setToolTip('Own Remote · ' + (allowHosting ? '已开启被控' : '未开启被控'));
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示主窗口', click: () => { if (win && !win.isDestroyed()) { win.show(); win.focus(); } } },
     { label: allowHosting ? '被控状态：已开启' : '被控状态：已关闭', enabled: false },
+    { label: elevatedMouse ? '撤销管理员窗口鼠标授权' : '允许远程鼠标点击管理员窗口',
+      visible: elevatedMouse || adminMouseSession(active), click: () => {
+        if (inputHelper?.adminMouse) stopInput();
+        else void authorizeAdminMouse();
+      } },
     { type: 'separator' },
     { label: '恢复本机声音', visible: hostOutputMute?.muted === true, click: () => {
       if (!hostOutputMute || hostOutputMute.session !== active) return;
@@ -1783,6 +1698,7 @@ function stopInput() {
   const helper = inputHelper;
   inputHelper = undefined;
   if (helper.stdin.writable) helper.stdin.end('release\n');
+  if (helper.adminMouse) updateTrayMenu();
 }
 
 async function drainInputForConsent(signal) {
@@ -1838,9 +1754,11 @@ function closeSession(message = '连接已断开。', notifyPeer = false, preser
   stopClipboardWatcher();
   if (!active) return;
   const session = active;
+  stopSessionHdrMedia(session);
   stopSessionCapture(session);
   if (!activeFileSession || activeFileSession.role !== 'host') closeHostDropWindow();
   session.pairingConsent?.abort();
+  session.adminMouseConsent?.abort();
   releaseHostOutputMute(session);
   clearTimeout(session.cliStartTimeout);
   closeRemoteFolderScope(session);
@@ -2303,6 +2221,7 @@ async function permitHost(from, message, payload) {
     }
   }
   session.authorized = true;
+  if (!dataOnly && (!await applyDefaultPrivacy(session) || active !== session)) return;
   win.webContents.setBackgroundThrottling(false);
   startClipboardWatcher(session);
   if (!win.isFocused()) win.flashFrame(true);
@@ -2316,9 +2235,10 @@ async function permitHost(from, message, payload) {
   const initialQuality = !hasPin && !dataOnly && session.permission.includes('view')
     ? startupVideoQuality(payload.initialQuality) : undefined;
   session.initialQuality = initialQuality;
+  session.offerAnnounced = true;
   announce('host-offer', { id: session.id, peer: from, sdp, display: session.screen,
     permissions: session.permission, directOnly: true, relayFallback: session.relayFallback, separateAudio, audioRequested, cursorOffer, initialQuality,
-    secureDesktop: session.secureDesktop, diagnosticId: diagnosticId(session) });
+    secureDesktop: session.secureDesktop, privacyActive: privacyScreen?.session === session && privacyScreen.enabled, diagnosticId: diagnosticId(session) });
   for (const candidate of session.incoming) announce('candidate', { id: session.id, candidate });
   session.incoming = [];
 }
@@ -2388,7 +2308,7 @@ async function receiveSignal(from, message) {
   } else if (message.kind === 'candidate') {
     if (!payload.candidate || typeof payload.candidate.candidate !== 'string' || payload.candidate.candidate.length > 2048) return;
     if (!(session.usingRelay ? isRelayUdpCandidate : isDirectUdpCandidate)(payload.candidate.candidate)) return;
-    if (session.role === 'host' && !session.authorized) {
+    if (session.role === 'host' && !session.offerAnnounced) {
       if (session.incoming.length < 64) session.incoming.push(payload.candidate);
     } else {
       announce('candidate', { id: session.id, candidate: payload.candidate });
@@ -2407,6 +2327,7 @@ async function receiveSignal(from, message) {
         fingerprints(payload.sdp, session.fileOnly || session.tcpOnly) !== session.offerFingerprint) return;
     if (!admitIceRestart(session.restartAdmissions, performance.now())) return;
     session.restartPending = true;
+    stopSessionHdrMedia(session, true);
     releaseHostOutputMute(session);
     session.appRouteGeneration = (session.appRouteGeneration || 0) + 1;
     session.remoteFolderRouteVerified = false;
@@ -2679,6 +2600,7 @@ function requestTurnIce(session) {
       clearTimeout(timer);
       session.finishTurnRequest = undefined;
       session.relayIceIssued = Boolean(iceServer && session === active && ready);
+      if (session.relayIceIssued) session.relayServer = iceServer;
       resolve(session.relayIceIssued ? iceServer : null);
     };
     if (!send({ type: 'turn', peer: session.peer, session: session.id })) session.finishTurnRequest(null);
@@ -3231,15 +3153,18 @@ async function launchSessionApp(value) {
   }
 }
 
-function startInputHelper() {
-  const helper = spawn(inputHelperPath(), [], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+function attachInputHelper(helper) {
   inputHelper = helper;
   const previousDrain = inputDrain;
   const closed = new Promise((resolve) => helper.once('close', () => resolve(true)));
   const drain = previousDrain ? Promise.all([previousDrain, closed]).then(() => true) : closed;
   inputDrain = drain;
   void drain.then(() => { if (inputDrain === drain) inputDrain = undefined; });
-  const forget = () => { if (inputHelper === helper) inputHelper = undefined; };
+  const forget = () => {
+    if (inputHelper !== helper) return;
+    inputHelper = undefined;
+    if (helper.adminMouse) updateTrayMenu();
+  };
   helper.on('error', () => {
     forget();
     announce('notice', { message: '无法启动 Windows 输入助手。' });
@@ -3248,7 +3173,82 @@ function startInputHelper() {
   helper.stdin.on('error', forget);
 }
 
+function startInputHelper() {
+  attachInputHelper(spawn(inputHelperPath(), [], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true }));
+}
+
+function adminMouseSession(session) {
+  return Boolean(session && session === active && session.role === 'host' && session.established && session.authorized &&
+    ready && allowHosting && !hostingPaused && !session.fileOnly && !session.tcpOnly && !session.secureDesktop &&
+    !session.viewOnlyOverride && !session.restartPending && !session.virtualTopologyChanging && !clientLocked() &&
+    session.permission.includes('input') && profile.trustedControllers[session.peer]?.permissions?.includes('input'));
+}
+
+function requestAdminMouseHelper(signal) {
+  if (signal.aborted) return Promise.resolve(null);
+  const child = spawn(inputHelperPath(), ['--admin-mouse-bridge'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  return new Promise((resolve) => {
+    let received = '';
+    let settled = false;
+    const finish = (helper) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', cancel);
+      child.stdout.removeListener('data', data);
+      if (!helper) child.kill();
+      resolve(helper);
+    };
+    const cancel = () => finish(null);
+    const data = (chunk) => {
+      received += chunk.toString('utf8');
+      if (received.length > 64) return cancel();
+      if (!received.includes('\n')) return;
+      if (received.trim() !== 'ready' || signal.aborted) return cancel();
+      child.adminMouse = true;
+      finish(child);
+    };
+    child.once('exit', cancel);
+    child.on('error', cancel);
+    child.stdin.on('error', cancel);
+    child.stdout.on('error', cancel);
+    child.stdout.on('data', data);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+}
+
+async function authorizeAdminMouse() {
+  const session = active;
+  if (!adminMouseSession(session) || session.adminMouseConsent || !canHostInput(session.id)) return;
+  const consent = new AbortController();
+  session.adminMouseConsent = consent;
+  const signal = AbortSignal.any([consent.signal, AbortSignal.timeout(60_000)]);
+  try {
+    await showProtectedDialog(async () => {
+      const result = await dialog.showMessageBox(win, {
+        type: 'warning', title: '授权管理员窗口鼠标', message: '允许当前远程设备点击本机管理员窗口？',
+        detail: '授权仅用于本次连接。结束连接后自动收回，也可从托盘菜单撤销。',
+        buttons: ['取消', '授权鼠标'], defaultId: 0, cancelId: 0, noLink: true, signal
+      });
+      if (result.response !== 1 || signal.aborted || !adminMouseSession(session)) return;
+      const helper = await requestAdminMouseHelper(signal);
+      if (!helper?.stdin.writable || signal.aborted || !adminMouseSession(session) || helper.exitCode !== null || helper.signalCode !== null) {
+        helper?.kill();
+        if (session === active) announce('notice', { message: '管理员窗口鼠标授权未生效。' });
+        return;
+      }
+      attachInputHelper(helper);
+      updateTrayMenu();
+      announce('notice', { message: '已允许当前远程设备点击管理员窗口。' });
+    }, signal);
+  } catch {
+    if (session === active) announce('notice', { message: '管理员窗口鼠标授权未生效。' });
+  } finally {
+    if (session.adminMouseConsent === consent) session.adminMouseConsent = undefined;
+  }
+}
+
 function writeInputCommands(commands) {
+  if (inputHelper?.adminMouse && !adminMouseSession(active)) stopInput();
   if (!inputHelper) startInputHelper();
   const batch = commands.join('\n') + '\n';
   if (inputHelper?.stdin.writable && inputHelper.stdin.writableLength + Buffer.byteLength(batch) <= 16384) {
@@ -3376,7 +3376,7 @@ function bindIpc() {
       virtualGamepadAllowed: profile.virtualGamepadAllowed === true,
       diskMountAllowed: profile.diskMountAllowed === true,
       wolRelayAllowed: profile.wolRelayAllowed === true,
-      privacySettings: { autoMute: profile.privacySettings?.autoMute === true },
+      privacySettings: privacySettings(profile.privacySettings),
       launchAtLogin,
       localShortcuts: readLocalShortcuts(profile.localShortcuts),
       clientLock: clientLock.status(),
@@ -3537,9 +3537,6 @@ function bindIpc() {
     return true;
   });
   handle('remote:virtual-display-state', () => queryVirtualDisplayState());
-  handleSetting('remote:download-privacy-driver', () =>
-    shell.openExternal('https://uuyc.163.com/download/'));
-  handleSetting('remote:authorize-privacy-driver', authorizePrivacyDriver);
   handleSetting('remote:virtual-display-create', (spec) => createHostVirtualDisplay(spec));
   handleSetting('remote:virtual-display-remove', (slot) => {
     if (privacyScreen) throw Error('请先关闭防窥屏。');
@@ -3613,10 +3610,11 @@ function bindIpc() {
   });
   handle('remote:toggle-all-windows', () => toggleAllWindows());
   handleSetting('remote:privacy-settings', (value) => {
-    const privacySettings = { autoMute: value?.autoMute === true };
-    profile = { ...profile, privacySettings };
-    persistProfile();
-    return privacySettings;
+    const settings = privacySettings(value);
+    const next = { ...profile, privacySettings: settings };
+    persistProfile(next);
+    profile = next;
+    return settings;
   });
   handleSetting('remote:wol-relay-allowed', (enabled) => {
     if (typeof enabled !== 'boolean') throw Error('WoL 代理选项无效。');
@@ -3780,7 +3778,6 @@ function bindIpc() {
       throw Error('当前会话无法切换显示器。');
     }
     preventModeMonitorSwitch(active, display);
-    if (privacyScreen && display !== privacyScreen.target) throw Error('防窥期间不能切换到其他显示器。');
     const approval = active.switchCapture;
     if (!approval || approval.display !== display || approval.expires <= performance.now()) {
       throw Error('新显示器的采集未获批准或已过期。');
@@ -3790,6 +3787,7 @@ function bindIpc() {
     if (!target) throw Error('目标显示器不可用。');
     const previousDisplay = active.screen;
     if (display !== previousDisplay) {
+      stopSessionHdrMedia(active, true);
       closeHostInk(active, true);
       if (active.previewCaptures?.has(display) || active.previewCapture?.display === display ||
           active.previewCaptureGrant?.display === display) {
@@ -3814,23 +3812,11 @@ function bindIpc() {
     return { current: active.screen, displays: allDisplaysInfo() };
   });
 
-  async function preparePrivacyCapture(id, token, route) {
-    if (!route?.display || token === undefined) return route;
-    const native = await startSessionNativeCapture({ id, token, display: route.display });
-    return { ...route, native: native || null };
-  }
-  handle('remote:privacy', async ({ id, enabled, remotely, captureToken } = {}) => {
+  handle('remote:privacy', ({ id, enabled, remotely } = {}) => {
     const session = active;
     if (!canShareScreen(session) || session.id !== id || typeof enabled !== 'boolean' || typeof remotely !== 'boolean') return;
     if (remotely && !canHostInput(id)) return privacyState(Boolean(privacyScreen?.enabled), 'permission');
-    const route = await beginPrivacyChange(session, enabled, remotely);
-    return preparePrivacyCapture(id, captureToken, route);
-  });
-  handle('remote:privacy-finish', async ({ id, switched, captureToken } = {}) => {
-    if (canShareScreen() && active.id === id && typeof switched === 'boolean') {
-      const route = await finishPrivacyChange(active, switched);
-      return preparePrivacyCapture(id, captureToken, route);
-    }
+    return beginPrivacyChange(session, enabled, remotely);
   });
 
   handleSetting('remote:enroll', async ({ origin, name, token }) => {
@@ -4101,9 +4087,12 @@ function bindIpc() {
   handle('remote:established', (id) => {
     const session = findSession(id);
     if (!ready || !session || !(session.authenticated || session.authorized)) return false;
+    const firstConnection = !session.established;
     if (!session.established && !inputHelper && !inputDrain && canHostInput(id)) startInputHelper();
     session.established = true;
+    if (firstConnection && privacyScreen?.session === session && privacyScreen.enabled) applyPrivacyAutoMute(privacyScreen);
     clearTimeout(session.recoveryTimeout);
+    if (session.role === 'host') updateTrayMenu();
     return true;
   });
   handle('remote:close', (id) => {
@@ -4127,10 +4116,8 @@ function bindIpc() {
     if (!canShareScreen(session) || session.id !== id || !session.cursorOffer || session.nativeCapture ||
         process.env.UU_QA_DIR || !sharedTexture?.importSharedTexture ||
         typeof token !== 'string' || !/^[a-f0-9-]{36}$/.test(token)) return false;
-    const owner = privacyScreen;
-    const transition = display !== undefined && Boolean(owner?.phase) && owner.session === session && owner.target === display;
     if (display === undefined ? session.established :
-        session.cursorOverlay !== true || (!transition && display !== session.screen) || session.restartPending) return false;
+        session.cursorOverlay !== true || display !== session.screen || session.restartPending) return false;
     const permittedDisplay = display ?? session.screen;
     const monitor = findDisplay(permittedDisplay);
     if (!monitor) return false;
@@ -4141,14 +4128,14 @@ function bindIpc() {
       path.join(__dirname, '..', 'build', 'native-capture', 'Release', 'uu-native-capture.exe');
     if (!fs.existsSync(binary)) return false;
     const target = { frame: win.webContents.mainFrame, token };
-    const readback = transition || (owner?.enabled && owner.session === session && owner.target === permittedDisplay);
     const available = () => canShareScreen(session, true) && session.nativeCapture?.target === target &&
-      (session.screen === permittedDisplay || (transition && privacyScreen === owner && owner.target === permittedDisplay && Boolean(owner.phase))) &&
+      session.screen === permittedDisplay &&
       win && !win.isDestroyed() && win.webContents.mainFrame === target.frame &&
       target.frame.url === DISPLAY_URI;
     const worker = openNativeCapture({ binary, bounds, target, sharedTexture, available,
       maxFps: session.initialQuality?.fps || undefined,
-      readbackFrame: readback ? (frame) => target.frame.send('remote:native-capture-readback', { token, ...frame }) : undefined,
+      readbackOnHdr: true,
+      readbackFrame: (frame) => target.frame.send('remote:native-capture-readback', { token, ...frame }),
       failed: () => { if (session.nativeCapture?.target === target) stopSessionCapture(session, true); },
       cursorChanged: (sample) => win.webContents.send('remote:native-capture-cursor', { token, sample }),
       bitmapReady: (bitmap) => win.webContents.send('remote:native-capture-cursor-bitmap', { token, bitmap }) });
@@ -4157,14 +4144,13 @@ function bindIpc() {
     // Switching an active stream still waits for a frame from the newly selected display.
     const ready = await (display === undefined ? worker.configured : worker.started);
     if (!ready || !worker.capturing()) return null;
-    if (transition) session.switchCapture = { display, expires: performance.now() + DISPLAY_CAPTURE_MS };
     return { width: bounds.width, height: bounds.height, ...worker.displayColor() };
   }
   handle('remote:native-capture-start', startSessionNativeCapture);
   handle('remote:native-capture-readback-ack', ({ id, token, sequence } = {}) => {
     const session = active;
     const capture = session?.nativeCapture;
-    return canShareScreen(session) && session.id === id && capture?.target.token === token &&
+    return canShareScreen(session, true) && session.id === id && capture?.target.token === token &&
       capture.worker.acknowledgeReadback(sequence);
   });
   handle('remote:native-capture-rate', ({ id, token, fps } = {}) => {
@@ -4178,6 +4164,62 @@ function bindIpc() {
     stopSessionCapture(active, failed === true);
     return true;
   });
+  handle('remote:hdr-media-start', ({ id, request, relay, fps, bitrate, height } = {}) => {
+    const session = active;
+    if (!canShareScreen(session) || session.id !== id || !session.established || session.secureDesktop ||
+        session.restartPending || session.hdrMedia || clientLocked() || process.env.UU_QA_DIR ||
+        typeof request !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(request) ||
+        typeof relay !== 'boolean' || relay !== (session.usingRelay === true) ||
+        !Number.isInteger(fps) || fps < 1 || fps > 60 || (height !== 720 && height !== 1080) ||
+        !Number.isInteger(bitrate) || bitrate < 500000 || bitrate > 80000000) return false;
+    const monitor = findDisplay(session.screen);
+    if (!monitor) return false;
+    const servers = relay ? session.relayServer && [session.relayServer] :
+      stunServers(profile.origin).map((url) => ({ urls: [url] }));
+    if (!servers) return false;
+    const binary = app.isPackaged ? path.join(process.resourcesPath, 'uu-hdr-media.exe') :
+      path.join(__dirname, '..', 'build', 'native-capture', 'Release', 'uu-hdr-media.exe');
+    if (!fs.existsSync(binary)) return false;
+    const [left, top, physicalWidth, physicalHeight] = physicalDisplayBounds(monitor);
+    const media = { request, display: session.screen };
+    session.hdrMedia = media;
+    try {
+      media.worker = startHdrMedia({
+        binary,
+        configuration: { servers, relay, x: left + Math.floor(physicalWidth / 2),
+          y: top + Math.floor(physicalHeight / 2), fps, bitrate, height },
+        offer: (sdp) => {
+          if (!canShareScreen(session) || session.hdrMedia !== media || media.display !== session.screen ||
+              session.secureDesktop || session.restartPending) {
+            stopSessionHdrMedia(session);
+            return;
+          }
+          announce('hdr-media-offer', { id, request, sdp });
+        },
+        ended: () => {
+          if (session.hdrMedia !== media) return;
+          stopSessionHdrMedia(session);
+          announce('hdr-media-ended', { id, request });
+        }
+      });
+      return true;
+    } catch {
+      stopSessionHdrMedia(session);
+      return false;
+    }
+  });
+  handle('remote:hdr-media-answer', ({ id, request, sdp } = {}) => {
+    const session = active;
+    const media = session?.hdrMedia;
+    return Boolean(canShareScreen(session) && session.id === id && media && media.request === request &&
+      media.display === session.screen && !session.secureDesktop && !session.restartPending &&
+      media.worker?.answer(sdp));
+  });
+  handle('remote:hdr-media-stop', ({ id, request } = {}) => {
+    if (!active?.hdrMedia || active.id !== id || active.hdrMedia.request !== request) return false;
+    stopSessionHdrMedia(active);
+    return true;
+  });
   handle('remote:capture-request', async ({ id, display, purpose }) => {
     if (!canShareScreen() || active.id !== id) throw Error('本次连接未授权屏幕共享。');
     const session = active;
@@ -4187,7 +4229,6 @@ function bindIpc() {
     if (typeof target !== 'string' || !findDisplay(target)) throw Error('目标显示器不可用。');
     if (!preview) {
       preventModeMonitorSwitch(session, target);
-      if (privacyScreen && target !== privacyScreen.target) throw Error('防窥期间不能采集其他显示器。');
     }
     if (preview && target === session.screen) throw Error('请选择另一台显示器。');
     if (preview && privacyScreen) throw Error('请先关闭防窥屏。');
@@ -4417,14 +4458,13 @@ function createWindow() {
         return hit;
       }
     }
-    const owner = privacyScreen?.phase ? privacyScreen : undefined;
-    const deadline = performance.now() + (owner ? 3500 : 1700);
+    const deadline = performance.now() + 1700;
     do {
       const revision = desktopSourcesRevision;
       const sources = await refreshDesktopSources(true);
       const source = sources.find((item) => item.display_id === displayId);
       if (source) return source;
-      if ((owner ? privacyScreen !== owner : revision === desktopSourcesRevision) ||
+      if (revision === desktopSourcesRevision ||
           !findDisplay(displayId) || performance.now() >= deadline) return;
       await new Promise((resolve) => setTimeout(resolve, 100));
     } while (performance.now() < deadline);
@@ -4452,8 +4492,7 @@ function createWindow() {
       revokePreviewInput(session, false, true, grant.display);
       session.previewCaptureGrant = grant;
     }
-    const privacyTransition = privacyScreen?.phase && privacyScreen.session === session && privacyScreen.target === grant.display;
-    if (!grant.preview && (!mainDisplay || privacyTransition)) {
+    if (!grant.preview && !mainDisplay) {
       revokePreviewInput(session);
       session.switchCapture = grant;
     }
@@ -4501,6 +4540,7 @@ function onWindowsLocked() {
   }
   hostingPaused = true;
   session.secureDesktop = true;
+  stopSessionHdrMedia(session, true);
   hostCode = undefined;
   hostRecovery = undefined;
   finishClientLockPrompt(clientLockPrompt);
@@ -4525,12 +4565,16 @@ function onWindowsLocked() {
   announce('display-change');
 }
 
-function resumeHosting(locked) {
+async function resumeHosting(locked) {
   windowsSessionLocked = hostingPaused = locked;
-  if (!locked && active?.secureDesktop) {
-    active.secureDesktop = false;
-    startClipboardWatcher(active);
-    announce('secure-desktop-state', { id: active.id, locked: false });
+  const session = active;
+  if (!locked && session?.secureDesktop) {
+    session.secureDesktop = false;
+    if (await applyDefaultPrivacy(session) && active === session && !windowsSessionLocked) {
+      startClipboardWatcher(session);
+      announce('secure-desktop-state', { id: session.id, locked: false,
+        privacyActive: privacyScreen?.session === session && privacyScreen.enabled });
+    }
   }
   updatePowerSaveBlocker();
   announce('display-change');
@@ -4581,12 +4625,7 @@ app.whenReady().then(() => {
   ensureTray();
   updatePowerSaveBlocker();
   screen.on('display-removed', (_event, display) => {
-    if (privacyScreen?.phase) return;
     const removedId = String(display.id);
-    if (privacyScreen?.enabled && !privacyScreen.phase && privacyScreen.target === removedId && !findDisplay(removedId)) {
-      privacyTopologyFailed(privacyScreen);
-      return;
-    }
     if (active?.previewCaptureGrant?.display === removedId) active.previewCaptureGrant = undefined;
     if (active?.captureRequest?.preview && active.captureRequest.display === removedId) active.captureRequest = undefined;
     if (active?.previewCaptures?.has(removedId) || active?.previewCapture?.display === removedId) {
@@ -4605,17 +4644,11 @@ app.whenReady().then(() => {
     announce('display-change');
     app.emit('uu-invalidate-desktop-sources', true);
   });
-  screen.on('display-added', (_event, display) => {
-    if (privacyScreen?.phase) return;
-    const addedId = String(display.id);
-    if (privacyScreen?.enabled && !privacyScreen.phase && addedId !== privacyScreen.target && findDisplay(addedId)) {
-      privacyTopologyFailed(privacyScreen);
-    }
+  screen.on('display-added', () => {
     announce('display-change');
     app.emit('uu-invalidate-desktop-sources', true);
   });
   screen.on('display-metrics-changed', (_event, display, changedMetrics) => {
-    if (privacyScreen?.phase) return;
     const displayId = String(display.id);
     if (active?.hostInk?.display === displayId) closeHostInk(active, true);
     if (active?.previewInputs?.has(displayId) || active?.previewInput?.display === displayId) {
@@ -4623,7 +4656,7 @@ app.whenReady().then(() => {
     }
     if (active?.role === 'host' && active.screen === displayId &&
         changedMetrics.some((metric) => metric !== 'workArea') && !active.virtualTopologyChanging &&
-        !privacyDisplayMetricsMayChange(active, display) && !acceptModeMetrics(active, display, changedMetrics)) {
+        !acceptModeMetrics(active, display, changedMetrics)) {
       closeSession('显示配置改变，屏幕共享已结束。', true);
     }
     announce('display-change');
@@ -4664,7 +4697,6 @@ app.on('before-quit', (event) => {
   }
   stopHostGamepad();
   virtualDisplayGuardian?.stop();
-  privacyDriver?.stop();
   ws?.close();
 });
 

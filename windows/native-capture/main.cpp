@@ -12,6 +12,7 @@
 #include <winrt/Windows.Graphics.DirectX.h>
 
 #include "frame-pacer.h"
+#include "hdr-encoder.h"
 #include "hdr-to-sdr.h"
 #include "yuv-readback.h"
 
@@ -54,6 +55,10 @@ struct Options {
     int monitorY = 0;
     unsigned maxFps = 60;
     bool readback = false;
+    bool hdrReadback = false;
+    bool readbackOnHdr = false;
+    unsigned hdrBitrate = 0;
+    unsigned hdrHeight = 1080;
 };
 
 template <typename T>
@@ -64,9 +69,24 @@ bool parseNumber(std::string_view value, T& destination) {
 
 bool parseOptions(int argc, char** argv, Options& options) {
     unsigned supplied = 0;
-    if (argc == 10 && std::string_view(argv[9]) == "--readback") {
+    if (argc == 13 && std::string_view(argv[9]) == "--hdr-hevc" && std::string_view(argv[11]) == "--hdr-height") {
+        if (!parseNumber(argv[12], options.hdrHeight) || (options.hdrHeight != 720 && options.hdrHeight != 1080)) return false;
+        argc -= 2;
+    }
+    if (argc == 11 && std::string_view(argv[9]) == "--hdr-hevc") {
+        if (!parseNumber(argv[10], options.hdrBitrate) ||
+            options.hdrBitrate < 500000 || options.hdrBitrate > 80000000) return false;
         options.readback = true;
-        --argc;
+        options.hdrReadback = true;
+        argc -= 2;
+    }
+    if (argc == 10) {
+        const std::string_view mode(argv[9]);
+        if (mode != "--readback" && mode != "--hdr-readback" && mode != "--readback-on-hdr") return false;
+        options.readbackOnHdr = mode == "--readback-on-hdr";
+        options.readback = !options.readbackOnHdr;
+        options.hdrReadback = mode == "--hdr-readback";
+        argc--;
     }
     if (argc != 9) return false;
     for (int index = 1; index < argc; index += 2) {
@@ -370,9 +390,9 @@ public:
         session_.StartCapture();
         char ready[224]{};
         snprintf(ready, sizeof(ready),
-                 "{\"type\":\"ready\",\"x\":%ld,\"y\":%ld,\"width\":%d,\"height\":%d,\"hdrDisplay\":%s,\"bitsPerColor\":%u}\n",
+                 "{\"type\":\"ready\",\"x\":%ld,\"y\":%ld,\"width\":%d,\"height\":%d,\"hdrDisplay\":%s,\"bitsPerColor\":%u,\"hdrWidth\":%d,\"hdrHeight\":%d,\"readback\":%s}\n",
                  bounds_.left, bounds_.top, size_.Width, size_.Height,
-                 hdrDisplay_ ? "true" : "false", bitsPerColor_);
+                 hdrDisplay_ ? "true" : "false", bitsPerColor_, hdrSize_.Width, hdrSize_.Height, readbackEnabled_ ? "true" : "false");
         if (!emit(ready)) return;
         std::thread cursor([this]() { runCursor(); });
         try {
@@ -390,7 +410,8 @@ public:
     void runFrames() {
         std::array<HANDLE, 3> events{stopEvent(), parent_.get(), events_->frame.get()};
         while (true) {
-            switch (WaitForMultipleObjects(static_cast<DWORD>(events.size()), events.data(), FALSE, 50)) {
+            const DWORD pollInterval = hdrEncoder_ && hdrEncoder_->pending() ? 3 : 50;
+            switch (WaitForMultipleObjects(static_cast<DWORD>(events.size()), events.data(), FALSE, pollInterval)) {
                 case WAIT_OBJECT_0:
                 case WAIT_OBJECT_0 + 1:
                     return;
@@ -403,7 +424,21 @@ public:
                     check_hresult(HRESULT_FROM_WIN32(GetLastError()));
                     throw CaptureError{"wait"};
             }
+            if (hdrEncoder_) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= nextHdrCheck_) {
+                    bool stillHdr = false;
+                    unsigned bits = 0;
+                    findMonitorAdapter(monitor_, stillHdr, bits);
+                    if (!stillHdr) throw CaptureError{"source-sdr"};
+                    nextHdrCheck_ = now + std::chrono::seconds(1);
+                }
+                publishHdrOutput();
+            }
             if (sequence_ > 0 && std::chrono::steady_clock::now() - lastPublishedAt_ >= IdleFrameInterval) {
+                publishIdleFrame();
+            } else if (hdrEncoder_ && !sequence_ && lastHdrInputUs_ &&
+                std::chrono::steady_clock::now() - lastHdrInputAt_ >= std::chrono::milliseconds(50)) {
                 publishIdleFrame();
             }
         }
@@ -432,8 +467,10 @@ public:
         if (fps >= 1 && fps <= 144) maxFps_.store(fps, std::memory_order_relaxed);
     }
 
+    void requestKeyframe() { keyframeRequested_.store(true); }
+
     void acknowledge(size_t slot, int64_t sequence) {
-        if (options_.readback) {
+        if (readbackEnabled_) {
             auto expected = sequence;
             if (slot == 0) pendingReadback_.compare_exchange_strong(expected, 0);
             return;
@@ -464,6 +501,9 @@ private:
         }
 
         auto monitorAdapter = findMonitorAdapter(monitor, hdrDisplay_, bitsPerColor_);
+        if (options_.hdrReadback && !hdrDisplay_) throw CaptureError{"source-sdr"};
+        readbackEnabled_ = options_.readback || (options_.readbackOnHdr && hdrDisplay_ &&
+            size_.Width % 2 == 0 && size_.Height % 2 == 0);
         // Create the WGC D3D11 device on the default hardware adapter first so shared NT textures
         // match Electron's GPU on hybrid-GPU laptops even when capturing a monitor on the secondary GPU.
         HRESULT deviceResult = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
@@ -476,14 +516,31 @@ private:
         }
         context4_ = context_.as<ID3D11DeviceContext4>();
         check_hresult(device_.as<ID3D11Device5>()->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), fence_.put_void()));
-        if (hdrDisplay_) {
+        if (hdrDisplay_ && !options_.hdrReadback) {
             hdrToSdr_.initialize(device_.get(), static_cast<UINT>(size_.Width), static_cast<UINT>(size_.Height),
                                 monitorSdrWhiteScale(monitor));
         }
-        if (options_.readback) {
+        if (readbackEnabled_) {
             if (size_.Width % 2 || size_.Height % 2) throw CaptureError{"readback-size"};
-            readback_.initialize(device_.get(), size_.Width, size_.Height);
-            if (hdrDisplay_) {
+            if (options_.hdrReadback) {
+                const auto landscape = size_.Width >= size_.Height;
+                const auto shortSide = options_.hdrHeight;
+                const auto longSide = shortSide * 16 / 9;
+                const auto scale = std::max({1.0, static_cast<double>(size_.Width) / (landscape ? longSide : shortSide),
+                                                   static_cast<double>(size_.Height) / (landscape ? shortSide : longSide)});
+                hdrSize_ = {static_cast<int>(size_.Width / scale) & ~1, static_cast<int>(size_.Height / scale) & ~1};
+                if (hdrSize_.Width < 2 || hdrSize_.Height < 2) throw CaptureError{"readback-size"};
+            }
+            const auto output = options_.hdrReadback ? hdrSize_ : size_;
+            readback_.initialize(device_.get(), size_.Width, size_.Height, output.Width, output.Height, options_.hdrReadback);
+            if (options_.hdrBitrate) {
+                try {
+                    hdrEncoder_ = std::make_unique<HdrEncoder>(output.Width, output.Height, options_.maxFps, options_.hdrBitrate);
+                } catch (const hresult_error&) {
+                    throw CaptureError{"hdr-encoder-unavailable"};
+                }
+            }
+            if (hdrDisplay_ && !options_.hdrReadback) {
                 D3D11_TEXTURE2D_DESC texture{};
                 texture.Width = size_.Width;
                 texture.Height = size_.Height;
@@ -545,7 +602,7 @@ private:
         cursor.cbSize = sizeof(cursor);
         if (!GetCursorInfo(&cursor) || (cursor.flags & CURSOR_SHOWING) == 0 ||
             (cursor.flags & CURSOR_SUPPRESSED) != 0) {
-            if (!emit("{\"type\":\"cursor\",\"visible\":false}\n")) stop();
+            if (!emitCursor("{\"type\":\"cursor\",\"visible\":false}\n")) stop();
             return;
         }
         const char* shape = "arrow";
@@ -584,7 +641,7 @@ private:
                     payload.append(header);
                     payload.append(encoded);
                     payload.append("\"}\n");
-                    if (!emit(payload.c_str())) {
+                    if (!emitCursor(payload.c_str())) {
                         stop();
                         return;
                     }
@@ -607,7 +664,7 @@ private:
                          "{\"type\":\"cursor\",\"visible\":false,\"offScreen\":true,\"shape\":\"%s\"}\n",
                          shape);
             }
-            if (!emit(offscreen)) stop();
+            if (!emitCursor(offscreen)) stop();
             return;
         }
         const LONG rangeX = std::max(1L, currentBounds.right - currentBounds.left - 1);
@@ -624,7 +681,7 @@ private:
                      "{\"type\":\"cursor\",\"visible\":true,\"x\":%.7f,\"y\":%.7f,\"shape\":\"%s\"}\n",
                      x, y, shape);
         }
-        if (!emit(message)) stop();
+        if (!emitCursor(message)) stop();
     }
 
     static com_ptr<IDXGIAdapter1> findMonitorAdapter(HMONITOR monitor, bool& hdrDisplay, unsigned& bitsPerColor) {
@@ -691,7 +748,7 @@ private:
             latest = std::move(next);
         }
         if (!latest) return;
-        if (options_.readback && pendingReadback_.load() != 0) return;
+        if (readbackEnabled_ && pendingReadback_.load() != 0) return;
         auto size = latest.ContentSize();
         if (size.Width != size_.Width || size.Height != size_.Height) throw CaptureError{"display-resized"};
         const int64_t timestampUs = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -708,7 +765,7 @@ private:
         const DXGI_FORMAT expectedFormat = hdrDisplay_ ? HdrToSdr::InputFormat : TextureFormat;
         if (description.Width != static_cast<UINT>(size_.Width) || description.Height != static_cast<UINT>(size_.Height) ||
             description.Format != expectedFormat) throw CaptureError{"capture-format"};
-        const bool published = options_.readback ? publishReadback(source.get(), timestampUs) :
+        const bool published = readbackEnabled_ ? publishReadback(source.get(), timestampUs) :
             publishFrame(source.get(), timestampUs, true);
         if (published) framePacer_.published(timestampUs, fps);
     }
@@ -720,18 +777,35 @@ private:
         const auto remainder = counter.QuadPart % frequency.QuadPart;
         const auto timestampUs = seconds * 1'000'000 + remainder * 1'000'000 / frequency.QuadPart;
         if (timestampUs <= lastTimestampUs_ || timestampUs > MaxJsInteger) return;
-        if (options_.readback) publishReadback(nullptr, timestampUs);
+        if (readbackEnabled_) publishReadback(nullptr, timestampUs);
         else publishFrame(slots_[lastSlot_].texture.get(), timestampUs, false);
     }
 
     bool publishReadback(ID3D11Texture2D* source, int64_t timestampUs) {
         if (pendingReadback_.load() != 0) return false;
         if (source) {
-            if (hdrDisplay_) {
+            if (hdrDisplay_ && !options_.hdrReadback) {
                 hdrToSdr_.convert(context_.get(), source, toneMappedView_.get());
                 source = toneMapped_.get();
             }
             readback_.copy(context_.get(), source);
+        }
+        if (hdrEncoder_) {
+            if (timestampUs <= lastHdrInputUs_) return false;
+            const auto now = std::chrono::steady_clock::now();
+            const bool hadPendingInput = hdrEncoder_->pending();
+            if (hadPendingInput && now - lastHdrOutputAt_ >= std::chrono::seconds(2)) {
+                throw CaptureError{"hdr-encoder-timeout"};
+            }
+            const auto keyframe = keyframeRequested_.exchange(false);
+            if (!hdrEncoder_->submit(readback_.pixels(), timestampUs, keyframe)) {
+                if (keyframe) keyframeRequested_.store(true);
+                return false;
+            }
+            if (!hadPendingInput) lastHdrOutputAt_ = now;
+            lastHdrInputUs_ = timestampUs;
+            lastHdrInputAt_ = now;
+            return true;
         }
         if (++sequence_ > MaxJsInteger) throw CaptureError{"sequence-overflow"};
         pendingReadback_.store(sequence_);
@@ -744,6 +818,24 @@ private:
         if (emit(message, pixels.data(), pixels.size())) return true;
         stop();
         return false;
+    }
+
+    void publishHdrOutput() {
+        if (!hdrEncoder_->pending() || pendingReadback_.load() != 0) return;
+        auto unit = hdrEncoder_->read();
+        if (unit.bytes.empty()) return;
+        if (unit.timestampUs <= lastTimestampUs_ || unit.bytes.size() > 4 * 1024 * 1024) {
+            throw CaptureError{"hdr-encoder-output"};
+        }
+        if (++sequence_ > MaxJsInteger) throw CaptureError{"sequence-overflow"};
+        pendingReadback_.store(sequence_);
+        lastTimestampUs_ = unit.timestampUs;
+        lastHdrOutputAt_ = lastPublishedAt_ = std::chrono::steady_clock::now();
+        char message[192]{};
+        snprintf(message, sizeof(message),
+                 "{\"type\":\"hevc\",\"sequence\":%lld,\"timestampUs\":%lld,\"bytes\":%zu}\n",
+                 static_cast<long long>(sequence_), static_cast<long long>(unit.timestampUs), unit.bytes.size());
+        if (!emit(message, unit.bytes.data(), unit.bytes.size())) stop();
     }
 
     bool publishFrame(ID3D11Texture2D* source, int64_t timestampUs, bool fresh) {
@@ -788,6 +880,12 @@ private:
         return false;
     }
 
+    bool emitCursor(const char* message) const {
+        if (!readbackEnabled_) return emit(message);
+        // Do not wait for the video pipe to finish writing a full I420 frame.
+        return fputs(message, stderr) >= 0 && fflush(stderr) == 0;
+    }
+
     static bool emit(const char* message, const uint8_t* data = nullptr, size_t bytes = 0) {
         static std::mutex output;
         std::lock_guard<std::mutex> lock(output);
@@ -795,6 +893,7 @@ private:
     }
 
     Options options_;
+    std::atomic<bool> readbackEnabled_{false};
     std::atomic<unsigned> maxFps_;
     FramePacer framePacer_;
     Handle parent_;
@@ -804,6 +903,12 @@ private:
     std::mutex slotLock_;
     std::atomic<int64_t> pendingReadback_{0};
     YuvReadback readback_;
+    std::unique_ptr<HdrEncoder> hdrEncoder_;
+    std::atomic<bool> keyframeRequested_{false};
+    int64_t lastHdrInputUs_ = 0;
+    std::chrono::steady_clock::time_point lastHdrInputAt_;
+    std::chrono::steady_clock::time_point lastHdrOutputAt_;
+    std::chrono::steady_clock::time_point nextHdrCheck_;
     com_ptr<ID3D11Texture2D> toneMapped_;
     com_ptr<ID3D11RenderTargetView> toneMappedView_;
     struct CursorShape {
@@ -819,6 +924,7 @@ private:
     HMONITOR monitor_ = nullptr;
     RECT bounds_{};
     SizeInt32 size_{};
+    SizeInt32 hdrSize_{};
     bool hdrDisplay_ = false;
     unsigned bitsPerColor_ = 8;
     com_ptr<ID3D11Device> device_;
@@ -856,6 +962,10 @@ void handleLine(MonitorCapture& capture, std::string_view line) {
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     if (line == "stop") {
         capture.stop();
+        return;
+    }
+    if (line == "keyframe") {
+        capture.requestKeyframe();
         return;
     }
     if (line.substr(0, 4) == "fps ") {
@@ -920,7 +1030,7 @@ int main(int argc, char** argv) {
         fault("arguments");
         return 2;
     }
-    if (options.readback && _setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
+    if ((options.readback || options.readbackOnHdr) && _setmode(_fileno(stdout), _O_BINARY) == -1) return 1;
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
         !AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         fault("dpi-awareness");
@@ -944,7 +1054,8 @@ int main(int argc, char** argv) {
     } catch (const CaptureError& error) {
         fault(error.code);
     } catch (const hresult_error& error) {
-        fprintf(stderr, "Native Windows capture failed with HRESULT 0x%08lx.\n", static_cast<unsigned long>(error.code().value));
+        if (!options.readback && !options.readbackOnHdr)
+            fprintf(stderr, "Native Windows capture failed with HRESULT 0x%08lx.\n", static_cast<unsigned long>(error.code().value));
         fault("windows-api");
     } catch (...) {
         fault("internal");

@@ -120,6 +120,9 @@ internal class RemoteSession(
     private val onAuthorizationRevoked: () -> Unit = {},
     preparedOffer: PreparedDesktopOffer? = null,
     private val allowRelayFallback: Boolean = false,
+    private val hdrSurface: HdrViewerSurface? = null,
+    private val hdrDecoderName: () -> String? = { null },
+    private val onHdrStatus: (String?) -> Unit = {},
 ) {
     private val dataOnly: Boolean get() = fileOnly || tcpOnly
 
@@ -135,6 +138,11 @@ internal class RemoteSession(
 
     val id = randomId(16)
     private val main = Handler(Looper.getMainLooper())
+    private var preferHdr = false
+    private var hdrRequest: String? = null
+    private var hdrViewer: HdrViewerConnection? = null
+    private val hdrDeadline = Runnable { closeHdrViewer("HDR 协商超时，当前为 SDR") }
+    private val restartHdrViewer = Runnable { requestHdrViewer() }
     private val moveIntervalMillis = pointerMoveInterval(pointerRefreshHz)
     private val requested = when {
         fileOnly -> {
@@ -536,6 +544,10 @@ internal class RemoteSession(
                                 if (text.length <= maxClipboardText) onClipboard(text)
                             }
                             "quality-result" -> receiveQualityResult(message)
+                            "hdr-media-offer" -> receiveHdrOffer(message)
+                            "hdr-media-ended" -> if (hdrRequest != null && message.opt("request") == hdrRequest) {
+                                closeHdrViewer("HDR 不可用，当前为 SDR", notify = false)
+                            }
                             "latency-pong" -> receiveTimingPong(message)
                             "motion-ready" -> {
                                 if (motionFenceAt != 0L && message.opt("epoch") == motionEpoch) {
@@ -669,6 +681,7 @@ internal class RemoteSession(
         if (dataOnly || androidShareHost || windowsLocked == locked && windowsSignInAvailable == available) return
         windowsLocked = locked
         windowsSignInAvailable = available
+        if (locked) closeHdrViewer() else scheduleHdrViewer()
         if (!locked) {
             waitingForWindowsSignIn = false
             main.removeCallbacks(windowsSignInTimeout)
@@ -928,7 +941,95 @@ internal class RemoteSession(
             } else null
         pendingQuality = null
         main.removeCallbacks(qualityTimeout)
-        onQualityResult(result, note)
+        if (result) {
+            preferHdr = quality.hdr
+            closeHdrViewer()
+        }
+        onQualityResult(result, if (result && quality.hdr && hdrSurface != null && hdrDecoderName() != null) null else note)
+        if (result && preferHdr) scheduleHdrViewer()
+    }
+
+    private fun hdrRouteReady(): Boolean =
+        !closed && !dataOnly && !androidShareHost && !windowsLocked && sessionEstablished &&
+            answered && !offerInFlight && !recovering && channelReady() && routeAllowed()
+
+    private fun sendHdr(message: JSONObject): Boolean {
+        val channel = inputChannel ?: return false
+        if (!hdrRouteReady() || channel.bufferedAmount() > 32_768) return false
+        val bytes = message.toString().toByteArray(Charsets.UTF_8)
+        return bytes.size <= 105_000 && channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+    }
+
+    private fun scheduleHdrViewer() {
+        if (!preferHdr || hdrSurface == null || hdrRequest != null) return
+        main.removeCallbacks(restartHdrViewer)
+        main.postDelayed(restartHdrViewer, 300)
+    }
+
+    private fun requestHdrViewer() {
+        if (!preferHdr || hdrSurface == null || hdrRequest != null || !hdrRouteReady()) return
+        if (hdrDecoderName() == null) {
+            onHdrStatus("手机当前不支持 HDR10 显示或 Main 10 硬解，当前为 SDR")
+            return
+        }
+        val request = randomId(16)
+        if (sendHdr(JSONObject().put("type", "hdr-media-start").put("request", request))) {
+            hdrRequest = request
+            onHdrStatus("正在协商 HDR，当前为 SDR")
+            main.postDelayed(hdrDeadline, 7_000)
+        }
+    }
+
+    private fun receiveHdrOffer(message: JSONObject) {
+        val request = hdrRequest ?: return
+        val target = hdrSurface ?: return
+        if (hdrViewer != null || !preferHdr || !hdrRouteReady() || message.opt("request") != request ||
+            message.opt("relay") != usingRelay) return
+        val decoder = hdrDecoderName() ?: return closeHdrViewer("手机当前无法使用 HDR10，当前为 SDR")
+        val sdp = (message.opt("sdp") as? String)?.takeIf { it.length in 1..96_000 } ?: return
+        val relay = if (usingRelay) relayIceServer ?: return closeHdrViewer("HDR 中继暂不可用，当前为 SDR") else null
+        main.removeCallbacks(hdrDeadline)
+        main.postDelayed(hdrDeadline, 15_000)
+        target.prepare(onReady = { surface ->
+            if (hdrRequest == request && hdrRouteReady()) {
+                val viewer = runCatching { HdrViewerConnection(origin, relay, decoder, surface, main,
+                    onAnswer = { answer ->
+                        hdrRequest == request && sendHdr(JSONObject().put("type", "hdr-media-answer")
+                            .put("request", request).put("sdp", answer))
+                    },
+                    onPresentation = { width, height ->
+                        if (hdrRequest == request && hdrRouteReady() && !target.active) {
+                            main.removeCallbacks(hdrDeadline)
+                            hdrViewer?.rendered()
+                            target.present()
+                            onHdrStatus("HDR 10-bit · HEVC Main 10 · ${width}×${height}")
+                            sendHdr(JSONObject().put("type", "hdr-media-presented").put("request", request))
+                        }
+                    },
+                    onFailure = {
+                        if (hdrRequest == request) closeHdrViewer("HDR 播放失败，当前为 SDR")
+                    }) }.getOrElse {
+                    closeHdrViewer("HDR 解码器启动失败，当前为 SDR")
+                    return@prepare
+                }
+                hdrViewer = viewer
+                viewer.start(sdp)
+            }
+        }, onLost = {
+            if (hdrRequest == request) closeHdrViewer("HDR 显示已中断，当前为 SDR")
+        })
+    }
+
+    private fun closeHdrViewer(note: String? = null, notify: Boolean = true) {
+        main.removeCallbacks(hdrDeadline)
+        main.removeCallbacks(restartHdrViewer)
+        val request = hdrRequest
+        hdrRequest = null
+        hdrViewer?.close()
+        hdrViewer = null
+        hdrSurface?.clear()
+        if (notify && request != null) sendHdr(JSONObject().put("type", "hdr-media-stop").put("request", request))
+        onHdrStatus(note)
     }
 
     fun canUseClipboard(): Boolean = permittedClipboard && !windowsLocked && !isViewingOnly() && !pictureInPicture &&
@@ -1073,6 +1174,10 @@ internal class RemoteSession(
         if (!screenModes.changing) {
             main.removeCallbacks(screenModeTimeout)
             if (viewOnlyOverride) screenModes.clearCatalog()
+            if (update.phase == ScreenModePhase.COMPLETE) {
+                closeHdrViewer()
+                scheduleHdrViewer()
+            }
         }
         refreshRemoteAppAccess()
         refreshScreenModeAccess()
@@ -1200,7 +1305,9 @@ internal class RemoteSession(
             list.add(RemoteDisplay(id, label, item.optInt("width", 0), item.optInt("height", 0), scale))
         }
         if (current !in ids) return
-        if (lastInputDisplay.isNotEmpty() && current != lastInputDisplay) {
+        val changedDisplay = lastInputDisplay.isNotEmpty() && current != lastInputDisplay
+        if (changedDisplay) {
+            closeHdrViewer()
             disableCursor()
             invalidateViewingInk()
             resetHover()
@@ -1209,6 +1316,7 @@ internal class RemoteSession(
             resetScreenModeRoute()
         }
         lastInputDisplay = current
+        if (changedDisplay) scheduleHdrViewer()
         maybeStartViewingInk()
         displayIds = ids
         hostReportsDisplaySwitch = message.opt("switchResult") == true
@@ -1757,6 +1865,7 @@ internal class RemoteSession(
     fun close(notifyPeer: Boolean = true, reason: String = "已断开") {
         main.removeCallbacks(windowsSignInTimeout)
         if (closed) return
+        closeHdrViewer(notify = notifyPeer)
         try {
             try {
                 invalidateViewingInk()
@@ -2272,6 +2381,7 @@ internal class RemoteSession(
         files?.allow(permittedFiles && verified && !windowsLocked)
         tcpMapping?.refresh()
         if (!verified) {
+            closeHdrViewer(notify = false)
             publishCursorPosition()
             releaseGamepad()
             clearHostOutputMuteState()
@@ -2281,6 +2391,8 @@ internal class RemoteSession(
             physicalKeyboard.clear()
             clipboardImages?.refresh()
             discardMove()
+        } else {
+            scheduleHdrViewer()
         }
     }
 

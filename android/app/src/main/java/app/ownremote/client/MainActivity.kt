@@ -136,6 +136,8 @@ open class MainActivity : Activity() {
     private var sessionBackCallback: OnBackInvokedCallback? = null
     private lateinit var viewer: FrameLayout
     private lateinit var renderer: SurfaceViewRenderer
+    private var hdrViewerSurface: HdrViewerSurface? = null
+    private var hdrPlaybackStatus: String? = null
     private lateinit var viewerAnnotation: ViewerAnnotationView
     private lateinit var remoteCursor: RemoteCursorView
     private lateinit var virtualTouchpad: VirtualTouchpadView
@@ -762,6 +764,7 @@ open class MainActivity : Activity() {
             contentDescription = "远程 Windows 画面"
             isClickable = false
             isFocusable = false
+            if (sessionHdrDecoder() != null) setZOrderMediaOverlay(true)
             init(egl.eglBaseContext, null)
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             setEnableHardwareScaler(false)
@@ -773,6 +776,11 @@ open class MainActivity : Activity() {
                 override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
                 override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
             })
+        }
+        if (sessionHdrDecoder() != null) {
+            hdrViewerSurface = HdrViewerSurface(renderer) { updateVideoRefreshRate() }.also { hdr ->
+                viewer.addView(hdr.view, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            }
         }
         viewer.addView(renderer, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         remoteCursor = RemoteCursorView(this, ::cursorViewport).apply {
@@ -968,6 +976,10 @@ open class MainActivity : Activity() {
         Signaling(identity, onEvent, onClosed)
 
     protected open fun createSessionRenderer(): SurfaceViewRenderer = SurfaceViewRenderer(this)
+
+    @Suppress("DEPRECATION")
+    private fun sessionHdrDecoder(): String? =
+        main10HdrDecoder(if (Build.VERSION.SDK_INT >= 30) display else windowManager.defaultDisplay)
 
     protected open val omitStartBitrateHint: Boolean get() = false
 
@@ -1338,6 +1350,7 @@ open class MainActivity : Activity() {
         renderer.scaleY = if (miniature) 1f else touchEngine.zoom
         renderer.translationX = if (miniature) 0f else touchEngine.panX
         renderer.translationY = if (miniature) 0f else (touchEngine.panY + touchEngine.keyboardShiftY)
+        hdrViewerSurface?.syncViewport()
         viewerAnnotation.invalidate()
         remoteCursor.updateViewport()
         if (pendingTouchpadCenter != null) refreshCursor()
@@ -1946,6 +1959,10 @@ open class MainActivity : Activity() {
         privacyButton = drawerPillToggleButton("防窥", active = false) { togglePrivacy() }
         privacyRow.addView(privacyButton)
         secCard.addView(privacyRow)
+        secCard.addView(drawerDivider(), LinearLayout.LayoutParams(-1, dp(1)).apply { leftMargin = dp(14); rightMargin = dp(14) })
+        secCard.addView(drawerNavRow("防窥画质（分辨率、帧率）") {
+            customQualityDialog(privacy = true)
+        })
         secCard.addView(drawerDivider(), LinearLayout.LayoutParams(-1, dp(1)).apply { leftMargin = dp(14); rightMargin = dp(14) })
         secCard.addView(drawerNavRow("远端电源管理", TextView(this).apply {
             text = "锁屏 · 重启 · 关机"
@@ -4236,6 +4253,14 @@ open class MainActivity : Activity() {
                             ?.close(notifyPeer = false, reason = "被控设备已撤销授权")
                     }
                 },
+                hdrSurface = if (fileOnly || tcpOnly || requireAndroidShare) null else hdrViewerSurface,
+                hdrDecoderName = ::sessionHdrDecoder,
+                onHdrStatus = {
+                    if (session === attempt) {
+                        hdrPlaybackStatus = it
+                        showQuality()
+                    }
+                },
                 preparedOffer = prepared,
                 allowRelayFallback = preferences.getBoolean("relay_fallback", false),
             )
@@ -4304,6 +4329,7 @@ open class MainActivity : Activity() {
         requestedQuality = identity.savedQuality(activeOrigin, peer)
         confirmedQuality = VideoQuality()
         qualityFeedback = null
+        hdrPlaybackStatus = null
         nextQualityRequestAt = 0L
         decodedVideo = null
         videoDelivery = null
@@ -4529,6 +4555,7 @@ open class MainActivity : Activity() {
         if (failed) showBanner(when (error) {
             "driver" -> "请先在被控电脑安装 UU 远程正式版"
             "driver-access" -> "请在被控电脑打开「设置 → 网络 → 授权防窥驱动」"
+            "driver-upgrade" -> "请在被控电脑重新授权一次防窥驱动，以更新后台组件"
             "driver-mode" -> "UU 虚拟显示驱动未能创建防窥屏"
             "permission" -> "请在被控电脑设置中允许远程虚拟屏操作"
             "busy" -> "被控电脑显示器正在切换或被占用"
@@ -4849,7 +4876,8 @@ open class MainActivity : Activity() {
         main.removeCallbacks(refreshQualitySettings)
     }
 
-    private fun customQualityDialog() {
+    private fun customQualityDialog(privacy: Boolean = false) {
+        if (attempt == null) return
         val panel = column(dp(16))
         val dimensions = VideoQuality.resolutions
         val rates = VideoQuality.frameRates
@@ -4868,7 +4896,8 @@ open class MainActivity : Activity() {
         }
         panel.addView(chroma444Box)
         panel.addView(hdrBox)
-        val dialog = AlertDialog.Builder(this).setTitle("分辨率、帧率与色彩").setView(ScrollView(this).apply { addView(panel) }).setNegativeButton("取消", null)
+        val title = if (privacy) "防窥画质" else "分辨率、帧率与色彩"
+        val dialog = AlertDialog.Builder(this).setTitle(title).setView(ScrollView(this).apply { addView(panel) }).setNegativeButton("取消", null)
             .setPositiveButton("应用") { _, _ ->
                 val (width, height) = dimensions[resolution.selectedItemPosition]
                 requestQuality(requestedQuality.copy(
@@ -4942,7 +4971,8 @@ open class MainActivity : Activity() {
 
     private fun updateVideoRefreshRate() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !::renderer.isInitialized) return
-        val surface = renderer.holder.surface
+        val hdr = hdrViewerSurface?.takeIf { it.active }
+        val surface = (hdr?.view ?: renderer).holder.surface
         if (!surface.isValid) return
         // This is a compositor hint. Do not force an interrupting display-mode switch.
         val fps = if (attempt?.isAndroidScreenShare() == true) 30
@@ -4965,8 +4995,10 @@ open class MainActivity : Activity() {
 
     private fun refreshQualityText() {
         val request = "请求 ${requestedQuality.summary()}"
-        val current = decodedVideo?.substringBefore(" · ")?.let { "实际 $it" }
-        val text = listOfNotNull(request, current, renderFpsLabel(), qualityFeedback).joinToString(" ｜ ")
+        val hdr = hdrViewerSurface?.active == true
+        val current = if (hdr) hdrPlaybackStatus else decodedVideo?.substringBefore(" · ")?.let { "实际 $it" }
+        val text = listOfNotNull(request, current, if (hdr) null else renderFpsLabel(),
+            if (hdr) null else hdrPlaybackStatus ?: qualityFeedback).joinToString(" ｜ ")
         if (qualityView.text.toString() != text) qualityView.text = text
         refreshDiagnostics()
     }
@@ -5480,24 +5512,24 @@ open class MainActivity : Activity() {
     }
 
     private fun captureRemoteScreenshot() {
-        if (!inSession || !::renderer.isInitialized || renderer.width <= 0 || renderer.height <= 0) {
+        if (!inSession || !::renderer.isInitialized) {
             showBanner("当前暂无可截取的远程画面")
             return
         }
-        val surface = renderer.holder.surface
-        if (surface == null || !surface.isValid) {
+        val currentVideo = hdrViewerSurface?.takeIf { it.active }?.view ?: renderer
+        if (!currentVideo.holder.surface.isValid || currentVideo.width <= 0 || currentVideo.height <= 0) {
             showBanner("画面尚未就绪，请稍后再试")
             return
         }
         val bitmap = runCatching {
-            Bitmap.createBitmap(renderer.width, renderer.height, Bitmap.Config.ARGB_8888)
+            Bitmap.createBitmap(currentVideo.width, currentVideo.height, Bitmap.Config.ARGB_8888)
         }.getOrNull()
         if (bitmap == null) {
             showBanner("截屏失败：内存不足")
             return
         }
         runCatching {
-            PixelCopy.request(renderer, bitmap, { result ->
+            PixelCopy.request(currentVideo, bitmap, { result ->
                 if (result != PixelCopy.SUCCESS) {
                     bitmap.recycle()
                     showBanner("截屏失败，请稍后重试")

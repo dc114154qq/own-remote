@@ -322,7 +322,7 @@ function syncHostCursor(call) {
     call.channel?.readyState === 'open' && call.hostCursorChannel?.readyState === 'open';
   if (enabled) call.hostCursor.start(call.displayId);
   else call.hostCursor.stop();
-  if (!call.privacyChanging && !call.privacyActive && call.startupNativeTrack && call.descriptionApplied && call.cursorNegotiated && routeAllowed(call) &&
+  if (!call.privacyChanging && call.startupNativeTrack && call.descriptionApplied && call.cursorNegotiated && routeAllowed(call) &&
       call.channel?.readyState === 'open' && call.hostCursorChannel?.readyState === 'open' &&
       !call.qualityApplying && !call.switchingDisplay &&
       !call.changingVirtualTopology && !call.inputRestartPending && !call.restartInProgress) {
@@ -406,9 +406,9 @@ function setupHostCursor(call) {
   };
 }
 
-async function openHostNativeCapture(call, display, started) {
+async function openHostNativeCapture(call, display) {
   if (typeof api.startNativeCapture !== 'function') return;
-  const native = started === undefined ? await api.startNativeCapture(call.id, display).catch(() => null) : started;
+  const native = await api.startNativeCapture(call.id, display).catch(() => null);
   if (!native) return;
   const { token, size, displayColor } = native;
   const track = $('native-capture-track').srcObject?.getVideoTracks()[0];
@@ -728,16 +728,15 @@ async function setHostPreview(call, target, request, slotIndex = 0) {
 }
 
 const privacyErrors = {
-  driver: '请先在被控电脑安装 UU 远程正式版，它会安装防窥所需的虚拟显示驱动。',
-  'driver-access': '请在被控电脑打开「设置 → 网络 → 授权防窥驱动」。',
-  'driver-cancelled': '已取消防窥驱动授权。',
-  'driver-mode': 'UU 虚拟显示驱动未能创建防窥屏。',
-  permission: '请在被控电脑设置中允许远程虚拟屏操作，并使用已配对的设备。',
-  busy: '显示器正在切换或被占用，请结束其他虚拟屏或分辨率操作后重试。',
-  topology: 'Windows 无法将画面切换到虚拟屏。',
-  capture: '防窥切换未完成，已在原连接恢复本机画面。',
-  shortcut: '被控电脑的防窥恢复快捷键已被占用。'
+  permission: '请使用已配对且有操控权限的设备。',
+  busy: '显示器正在切换，请稍后重试。',
+  shortcut: '被控电脑的防窥恢复快捷键已被占用。',
+  curtain: '被控电脑未能开启普通黑屏。'
 };
+
+function sendPrivacyState(call, failed, error) {
+  sendData(call, { type: 'privacy-state', enabled: Boolean(call.privacyActive), failed, error });
+}
 
 function showPrivacyState(call, { enabled, failed, error }) {
   call.privacyActive = enabled === true;
@@ -753,19 +752,12 @@ function showPrivacyState(call, { enabled, failed, error }) {
     call.privacyRequest = undefined;
     refreshPreview(call);
   }
-  else sendData(call, { type: 'privacy-state', enabled: call.privacyActive, failed, error });
+  else sendPrivacyState(call, failed, error);
 }
 
 async function setHostPrivacy(call, enabled, remotely = false) {
   if (current !== call || call.privacyChanging || (remotely && !canControl(call))) return;
-  if (call.previewChanging || call.switchingDisplay || call.promotingNativeCapture || call.qualityApplying ||
-      call.changingVirtualTopology || call.changingScreenMode) {
-    showPrivacyState(call, { enabled: Boolean(call.privacyActive), failed: true, error: 'busy' });
-    return;
-  }
-  call.privacyChanging = call.changingVirtualTopology = true;
-  suspendHostMotion(call, true);
-  call.hostCursor?.stop();
+  call.privacyChanging = true;
   try {
     if (enabled) {
       if ((call.previewSlots || []).some((slot) => slot.displayId)) {
@@ -774,47 +766,29 @@ async function setHostPrivacy(call, enabled, remotely = false) {
       }
       stopHostAnnotation(call, true);
     }
-    const useNative = call.cursorNegotiated && call.hostCursorChannel?.readyState === 'open';
-    let state = await api.privacy(call.id, enabled, remotely, useNative);
-    // Main verifies that the virtual output is active before requesting the new capture.
-    for (let attempt = 0; attempt < 2 && current === call && state?.display; attempt++) {
-      let switched = await switchHostDisplay(call, state.display, true, state.native);
-      if (!switched && state.native !== null && current === call) {
-        await api.abandonCapture(call.id, state.display).catch(() => {});
-        switched = await switchHostDisplay(call, state.display, true, null);
-      }
-      if (current !== call) return;
-      state = await api.finishPrivacy(call.id, switched === true, useNative);
-    }
-    if (current === call && state && !state.display) showPrivacyState(call, state);
-  } catch {
-    if (current === call) void api.close(call.id).catch(() => {});
+    if (current !== call) return;
+    const state = await api.privacy(call.id, enabled, remotely);
+    if (current === call && state) showPrivacyState(call, state);
   } finally {
-    call.privacyChanging = call.changingVirtualTopology = false;
-    if (current === call && !call.privacyActive && call.cursorNegotiated && !call.nativeCapture && call.videoSender?.track?.readyState === 'live') {
-      call.startupNativeTrack = call.videoSender.track;
-    }
+    call.privacyChanging = false;
     const queuedQuality = call.privacyQuality;
     call.privacyQuality = undefined;
     if (queuedQuality && current === call) void applyHostQuality(call, queuedQuality);
-    if (current === call && call.nativeCapture?.failed) void restoreHostVideo(call);
-    else if (current === call && call.videoSender?.track?.readyState === 'ended') void api.close(call.id).catch(() => {});
-    else syncHostCursor(call);
-    if (current === call) void sendHostScreenModes(call);
+    if (current === call) syncHostCursor(call);
   }
 }
 
-async function switchHostDisplay(call, targetId, privacySwitch = false, startedNative) {
+async function switchHostDisplay(call, targetId) {
   const result = (ok) => {
-    if (!privacySwitch) sendData(call, { type: 'display-switch-result', display: targetId, ok });
+    sendData(call, { type: 'display-switch-result', display: targetId, ok });
     return ok;
   };
   if (current !== call || call.role !== 'host' || !call.permissions.includes('view')) return;
   if (call.hostSecureDesktop || call.lockedMedia || call.switchingDisplay || call.promotingNativeCapture ||
-      call.previewChanging || (!privacySwitch && (call.privacyChanging || call.privacyActive)) || !targetId) {
+      call.previewChanging || call.privacyChanging || !targetId) {
     return result(false);
   }
-  if (targetId === call.displayId && !privacySwitch) {
+  if (targetId === call.displayId) {
     sendHostDisplays(call);
     return result(true);
   }
@@ -826,44 +800,21 @@ async function switchHostDisplay(call, targetId, privacySwitch = false, startedN
   const desktopRevision = call.desktopRevision;
   const currentDesktop = () => current === call && !call.hostSecureDesktop && desktopRevision === call.desktopRevision;
   let replacement;
-  let native;
   let committed = false;
   try {
     if (!previous || call.qualityApplying) throw Error('请稍后重试。');
-    if (privacySwitch) {
-      // Main already released input before changing the Windows display topology.
-      await closeHostNativeCapture(call);
-      if (currentDesktop() && call.cursorNegotiated && call.hostCursorChannel?.readyState === 'open') {
-        native = await openHostNativeCapture(call, targetId, startedNative);
-        if (native?.failed || native?.track.readyState === 'ended') {
-          await closeHostNativeCapture(call);
-          await api.abandonCapture(call.id, targetId).catch(() => {});
-          native = undefined;
-        }
-      }
-    } else if (call.permissions.includes('input')) await api.input(call.id, { type: 'release' });
+    if (call.permissions.includes('input')) await api.input(call.id, { type: 'release' });
     if (!currentDesktop()) return;
-    if (native) replacement = native.track;
-    else {
-      const stream = await acquireCapture(call, false, targetId);
-      replacement = stream.getVideoTracks()[0];
-      for (const track of stream.getTracks()) if (track !== replacement) track.stop();
-    }
+    const stream = await acquireCapture(call, false, targetId);
+    replacement = stream.getVideoTracks()[0];
+    for (const track of stream.getTracks()) if (track !== replacement) track.stop();
     if (!currentDesktop()) {
       return;
     }
     if (!replacement || replacement.readyState !== 'live') throw Error('新显示器未提供画面。');
-    if (!native) await waitForCaptureFrame(call, replacement, privacySwitch ? 5000 : 2500);
+    await waitForCaptureFrame(call, replacement);
     if (!currentDesktop()) return;
     replacement.contentHint = 'motion';
-    if (privacySwitch) {
-      // Windows may pause capture for several seconds during a topology change.
-      // Keep the requested resolution while WebRTC rebuilds its bitrate estimate.
-      call.privacyResolutionHoldUntil = performance.now() + 8000;
-      call.autoResolutionCeiling = undefined;
-      await setHostEncoding(call, call.lastQuality || autoQuality, replacement).catch(() => {});
-      if (!currentDesktop()) return;
-    }
     await call.videoSender.replaceTrack(replacement);
     if (!currentDesktop()) return;
     const conflictingPreview = (call.previewSlots || []).find((slot) => slot.displayId === targetId);
@@ -877,13 +828,13 @@ async function switchHostDisplay(call, targetId, privacySwitch = false, startedN
     call.local?.addTrack(replacement);
     call.local?.removeTrack(previous);
     call.displayId = info.current;
-    if (!native) await closeHostNativeCapture(call);
+    await closeHostNativeCapture(call);
     previous.stop();
     watchHostVideoTrack(call, replacement);
     const mids = advertisedPreviewMids(call);
     sendData(call, { type: 'displays', current: info.current, displays: info.displays, switchResult: true,
       previewMid: mids[0], ...(mids.length ? { previewMids: mids } : {}) });
-    call.startupNativeTrack = call.cursorNegotiated && !privacySwitch ? replacement : undefined;
+    call.startupNativeTrack = call.cursorNegotiated ? replacement : undefined;
     call.autoResolutionCeiling = undefined;
     call.automaticSlowFrames = undefined;
     call.hostVideoSnapshot = undefined;
@@ -893,12 +844,6 @@ async function switchHostDisplay(call, targetId, privacySwitch = false, startedN
     return true;
   } catch (error) {
     if (!currentDesktop()) return;
-    if (privacySwitch) {
-      if (!committed && replacement && call.videoSender?.track === replacement && previous?.readyState === 'live') {
-        await call.videoSender.replaceTrack(previous).catch(() => {});
-      }
-      return false;
-    }
     if (!committed && replacement && call.videoSender?.track === replacement) {
       try {
         if (previous?.readyState !== 'live') throw Error('原显示器已断开。');
@@ -920,14 +865,13 @@ async function switchHostDisplay(call, targetId, privacySwitch = false, startedN
   } finally {
     // Failed switches can keep using the previous cursorless video track.
     if (!committed) {
-      if (native && call.nativeCapture === native) await closeHostNativeCapture(call);
       replacement?.stop();
       void api.abandonCapture(call.id, targetId).catch(() => {});
     }
     call.switchingDisplay = false;
     if (call.nativeCapture?.failed) void restoreHostVideo(call);
     else syncHostCursor(call);
-    if (current === call && committed && !privacySwitch) void sendHostScreenModes(call);
+    if (current === call && committed) void sendHostScreenModes(call);
   }
 }
 
@@ -2366,7 +2310,7 @@ const disableControllerH265 = (() => {
   }
 })();
 
-function preferHardwareVideoCodecs(transceiver, direction, { chroma444 = false, hdr = false } = {}) {
+function preferHardwareVideoCodecs(transceiver, direction, { chroma444 = false } = {}) {
   if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
   const source = direction === 'send' ? RTCRtpSender : RTCRtpReceiver;
   const codecs = source?.getCapabilities?.('video')?.codecs;
@@ -2382,11 +2326,6 @@ function preferHardwareVideoCodecs(transceiver, direction, { chroma444 = false, 
   const rank = (codec) => {
     const mime = (codec.mimeType || '').toLowerCase();
     const fmtp = (codec.sdpFmtpLine || '').toLowerCase();
-    if (hdr) {
-      if (mime === 'video/av1' && (fmtp.includes('profile=1') || fmtp.includes('profile=2') || !fmtp.includes('profile='))) return 0;
-      if (mime === 'video/vp9' && (fmtp.includes('profile-id=2') || fmtp.includes('profile-id=3'))) return 1;
-      if ((mime === 'video/h265' || mime === 'video/hevc') && fmtp.includes('profile-id=2')) return 2;
-    }
     if (chroma444) {
       if (mime === 'video/vp9' && (fmtp.includes('profile-id=1') || fmtp.includes('profile-id=3'))) return 0;
       if (mime === 'video/av1' && (fmtp.includes('profile=1') || fmtp.includes('profile=2'))) return 1;
@@ -2412,7 +2351,7 @@ function preferHardwareVideoCodecs(transceiver, direction, { chroma444 = false, 
 }
 
 async function setHostEncoding(call, quality, track = call.videoSender?.track) {
-  const automatic = usesAutoQuality(quality);
+  const automatic = usesAutoSdrQuality(quality);
   const sender = call.videoSender;
   const capture = call.nativeCapture?.track === track ? call.nativeCapture : undefined;
   const settings = capture?.size ?? track?.getSettings();
@@ -2434,23 +2373,26 @@ async function setHostEncoding(call, quality, track = call.videoSender?.track) {
       Math.round(settings.height / scaleResolutionDownBy), maxFramerate)
     : (quality.bitrateKbps || 12000) * 1000;
   if (!maxBitrate) return false;
+  const hdrStandby = call.hdrMediaPresented === true;
   const limits = {
-    scaleResolutionDownBy,
+    scaleResolutionDownBy: hdrStandby && settings?.width && settings?.height
+      ? Math.max(scaleResolutionDownBy, Math.min(settings.width, settings.height) / 540)
+      : scaleResolutionDownBy,
     priority: 'high',
     networkPriority: 'high',
-    maxFramerate,
-    maxBitrate
+    maxFramerate: hdrStandby ? Math.min(maxFramerate, 15) : maxFramerate,
+    maxBitrate: hdrStandby ? Math.min(maxBitrate, 1000000) : maxBitrate
   };
-  const holdingResolution = call.privacyResolutionHoldUntil && performance.now() < call.privacyResolutionHoldUntil;
-  const degradationPreference = (quality.chroma444 || quality.hdr || holdingResolution)
+  const degradationPreference = quality.chroma444
     ? 'maintain-resolution'
     : (automatic || quality.height === 720 || (quality.bitrateKbps > 0 && quality.bitrateKbps <= 4000))
       ? 'maintain-framerate'
       : 'balanced';
-  const contentHint = (quality.chroma444 || quality.hdr) ? 'detail' : 'motion';
+  // Keep this SDR track available while the Android HDR receiver comes up or falls back.
+  const contentHint = quality.chroma444 ? 'detail' : 'motion';
   if (track && track.contentHint !== contentHint) track.contentHint = contentHint;
   const transceiver = call.rtc.getTransceivers().find((t) => t.sender === sender);
-  if (transceiver && (quality.chroma444 || quality.hdr)) preferHardwareVideoCodecs(transceiver, 'send', quality);
+  if (transceiver && quality.chroma444) preferHardwareVideoCodecs(transceiver, 'send', quality);
   if (parameters.degradationPreference !== degradationPreference ||
       Object.entries(limits).some(([key, value]) => encoding[key] !== value)) {
     Object.assign(encoding, limits);
@@ -2458,14 +2400,46 @@ async function setHostEncoding(call, quality, track = call.videoSender?.track) {
     await sender.setParameters(parameters);
   }
   if (capture && current === call && call.nativeCapture === capture && sender.track === capture.track) {
-    await api.setNativeCaptureFrameRate({ id: call.id, token: capture.token, fps: limits.maxFramerate }).catch(() => false);
+    await api.setNativeCaptureFrameRate({ id: call.id, token: capture.token, fps: hdrStandby ? 30 : maxFramerate }).catch(() => false);
   }
   return true;
 }
 
+function usesAutoSdrQuality(quality) {
+  return usesAutoQuality(quality?.hdr ? { ...quality, hdr: false } : quality);
+}
+
+function stopHostHdrMedia(call, notify = true) {
+  const request = call.hdrMediaRequest;
+  if (!request) return;
+  call.hdrMediaRequest = undefined;
+  const wasPresented = call.hdrMediaPresented === true;
+  call.hdrMediaPresented = false;
+  void api.stopHdrMedia({ id: call.id, request }).catch(() => {});
+  if (notify) sendData(call, { type: 'hdr-media-ended', request });
+  if (wasPresented && current === call) void setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
+}
+
+async function beginHostHdrMedia(call, event) {
+  const { request } = event;
+  if (!call.establishedReported || !call.permissions.includes('view') || !call.lastQuality?.hdr ||
+      call.restartInProgress || call.hostSecureDesktop || call.hdrMediaRequest ||
+      performance.now() < (call.nextHdrMediaRequest || 0) ||
+      typeof request !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(request)) return;
+  call.nextHdrMediaRequest = performance.now() + 750;
+  call.hdrMediaRequest = request;
+  const fps = Math.min(60, call.lastQuality.fps || 60);
+  const height = call.lastQuality.height === 720 ? 720 : 1080;
+  const preset = presetBitrateLimit(call.lastQuality.preset, height === 720 ? 1280 : 1920, height, fps);
+  const bitrate = Math.min(80000000, preset || (call.lastQuality.bitrateKbps || 12000) * 1000);
+  const started = await api.startHdrMedia({ id: call.id, request, relay: call.usingRelay === true, fps, bitrate, height })
+    .catch(() => false);
+  if (!started && call.hdrMediaRequest === request) stopHostHdrMedia(call);
+}
+
 async function applyAutomaticFrameBudget(call, track, outbound, packet, now) {
-  if (!usesAutoQuality(call.lastQuality) || call.qualityApplying || call.promotingNativeCapture ||
-      call.restartInProgress || call.inputRestartPending || call.privacyChanging ||
+  if (!usesAutoSdrQuality(call.lastQuality) || call.hdrMediaPresented || call.qualityApplying || call.promotingNativeCapture ||
+      call.restartInProgress || call.inputRestartPending || call.changingVirtualTopology ||
       now < (call.displayQualitySettlingUntil || 0) || !routeAllowed(call) || !outbound || !packet) {
     call.automaticSlowFrames = undefined;
     return;
@@ -2538,6 +2512,7 @@ async function applyHostQuality(call, event) {
     ok = await setHostEncoding(call, quality);
     if (ok) {
       call.lastQuality = quality;
+      stopHostHdrMedia(call);
       if (quality.chroma444 || quality.hdr) {
         const codecInfo = await activeOutboundVideoCodec(call);
         const dc = call.nativeCapture?.displayColor;
@@ -3271,7 +3246,7 @@ function adoptChannel(call, channel) {
       if (!call.previewChanging) {
         for (const slot of call.previewSlots || []) sendPreviewState(call, slot, 0, true);
       }
-      sendData(call, { type: 'privacy-state', enabled: Boolean(call.privacyActive) });
+      sendPrivacyState(call);
       if (Array.isArray(profile?.macs) && profile.macs.length) {
         sendData(call, { type: 'host-info', macs: profile.macs });
       }
@@ -3403,6 +3378,21 @@ function adoptChannel(call, channel) {
       if (data.length <= 192) receiveScreenModeResult(call, event);
     } else if (event.type === 'quality' && call.role === 'host') {
       if (data.length <= 160) await applyHostQuality(call, event);
+    } else if (event.type === 'hdr-media-start' && call.role === 'host') {
+      if (channel === call.channel && data.length <= 96) await beginHostHdrMedia(call, event);
+    } else if (event.type === 'hdr-media-answer' && call.role === 'host') {
+      if (channel === call.channel && data.length <= 105000 && event.request === call.hdrMediaRequest) {
+        const accepted = await api.answerHdrMedia({ id: call.id, request: event.request, sdp: event.sdp }).catch(() => false);
+        if (!accepted && event.request === call.hdrMediaRequest) stopHostHdrMedia(call);
+      }
+    } else if (event.type === 'hdr-media-stop' && call.role === 'host') {
+      if (channel === call.channel && event.request === call.hdrMediaRequest) stopHostHdrMedia(call, false);
+    } else if (event.type === 'hdr-media-presented' && call.role === 'host') {
+      if (channel === call.channel && call.hdrMediaRequest && event.request === call.hdrMediaRequest &&
+          data.length <= 100 && !call.hdrMediaPresented) {
+        call.hdrMediaPresented = true;
+        void setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
+      }
     } else if (event.type === 'switch-display' && call.role === 'host') {
       if (data.length <= 160 && typeof event.display === 'string' && event.display.length <= 64) {
         if (call.motionInput && !call.viewOnlyOverride) await queueTrackpadInput(call, async () => {
@@ -3961,11 +3951,7 @@ async function showPath(call) {
       call.hostVideoSnapshot = snapshot;
       showHostVideo(describeHostVideo(packet));
       const now = performance.now();
-      if (call.privacyResolutionHoldUntil && now >= call.privacyResolutionHoldUntil &&
-          !call.privacyChanging && !call.qualityApplying && !call.promotingNativeCapture) {
-        call.privacyResolutionHoldUntil = undefined;
-        void setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
-      } else void applyAutomaticFrameBudget(call, track, snapshot.outbound, packet, now);
+      void applyAutomaticFrameBudget(call, track, snapshot.outbound, packet, now);
       if (packet && call.channel.bufferedAmount === 0 && now - (call.lastHostVideoStatsAt ?? -Infinity) >= 1000 &&
           sendData(call, packet)) {
         call.lastHostVideoStatsAt = now;
@@ -4163,6 +4149,7 @@ function disposeCall(call) {
   call.cursorOverlay?.close();
   call.cursorOverlay = undefined;
   closeHostNativeCapture(call);
+  stopHostHdrMedia(call, false);
   closeVideoCadence(call);
   call.pointerMotion?.clear();
   call.androidShareAudio?.close();
@@ -4341,7 +4328,6 @@ async function localOffer(call, restart) {
     type: offer.type,
     sdp: tuneVideoSdp(offer.sdp, 4000, {
       chroma444: qualityPrefs.chroma444 === true,
-      hdr: qualityPrefs.hdr === true,
       disableH265: disableControllerH265
     })
   });
@@ -4796,7 +4782,7 @@ async function showLockedMedia(call) {
 }
 
 async function startHost({ id, peer, sdp, display, permissions, directOnly, separateAudio, audioRequested, cursorOffer,
-  initialQuality, diagnosticId, relayFallback, secureDesktop }) {
+  initialQuality, diagnosticId, relayFallback, secureDesktop, privacyActive }) {
   clearDeviceShortcut();
   const call = createCall(id, 'host', peer, permissions, directOnly, diagnosticId);
   call.relayFallback = relayFallback === true;
@@ -4804,6 +4790,7 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
   call.desktopRevision = 0;
   noteDescriptionCandidates(call, 'remote', sdp);
   call.displayId = display;
+  if (privacyActive) showPrivacyState(call, { enabled: true });
   try {
     if (call.dataOnly) {
       await localAnswer(call, sdp, false);
@@ -4951,6 +4938,15 @@ const events = {
     await startControllerCall(id, peer, permissions, directOnly, diagnosticId, audioMode, preferences);
   },
   'host-offer': startHost,
+  'hdr-media-offer': ({ id, request, sdp }) => {
+    const call = calls.get(id);
+    if (!call || call.hdrMediaRequest !== request) return;
+    if (!sendData(call, { type: 'hdr-media-offer', request, sdp, relay: call.usingRelay === true })) stopHostHdrMedia(call);
+  },
+  'hdr-media-ended': ({ id, request }) => {
+    const call = calls.get(id);
+    if (call?.hdrMediaRequest === request) stopHostHdrMedia(call);
+  },
   'native-capture-failed': ({ id, token }) => {
     const call = calls.get(id);
     if (current !== call || call?.nativeCapture?.token !== token) return;
@@ -4979,12 +4975,13 @@ const events = {
       }
     }
   },
-  'secure-desktop-state': ({ id, locked }) => {
+  'secure-desktop-state': ({ id, locked, privacyActive }) => {
     const call = current;
     if (!call || call.id !== id || call.role !== 'host' || typeof locked !== 'boolean') return;
     if (call.hostSecureDesktop === locked) return;
     call.hostSecureDesktop = locked;
     call.desktopRevision++;
+    if (privacyActive) showPrivacyState(call, { enabled: true });
     if (call.lockedMedia) {
       if (locked) call.cancelCapture?.();
       else void resumeLockedCapture(call);
@@ -6057,23 +6054,15 @@ $('service-status-btn').addEventListener('click', run(async () => {
 $('privacy-settings-btn').addEventListener('click', () => {
   if (clientLocked()) return;
   $('privacy-auto-mute').checked = profile?.privacySettings?.autoMute === true;
+  $('privacy-auto-start').checked = profile?.privacySettings?.autoStart === true;
   $('privacy-settings-dialog').showModal();
 });
-$('download-privacy-driver').addEventListener('click', run(() => api.downloadPrivacyDriver()));
-$('authorize-privacy-driver').addEventListener('click', run(async () => {
-  const button = $('authorize-privacy-driver');
-  button.disabled = true;
-  try {
-    const result = await api.authorizePrivacyDriver();
-    if (!result?.ok) throw Error(privacyErrors[result?.error] || privacyErrors['driver-access']);
-    button.textContent = '防窥驱动已授权';
-  } finally { button.disabled = false; }
-}));
 $('privacy-settings-close').addEventListener('click', () => $('privacy-settings-dialog').close());
 $('privacy-settings-form').addEventListener('submit', run(async (event) => {
   event.preventDefault();
   profile.privacySettings = await api.privacySettings({
-    autoMute: $('privacy-auto-mute').checked
+    autoMute: $('privacy-auto-mute').checked,
+    autoStart: $('privacy-auto-start').checked
   });
   $('privacy-settings-dialog').close();
   notice('已保存防窥屏设置。');

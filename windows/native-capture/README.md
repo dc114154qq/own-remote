@@ -2,7 +2,11 @@
 
 此辅助进程用 Windows Graphics Capture 采集指定显示器，以 D3D11 共享纹理向父进程交付 BGRA8 画面。它关闭 WGC 的光标合成，另外发送光标位置和常见系统形状。辅助进程以内置管道收发消息，使用 Electron 主进程的既有会话授权和显示器选择。
 
-HDR 显示器使用 FP16 采集。转换在 GPU 中按该屏的 Windows SDR 白位归一化，然后将 SDR BGRA8 共享给 Electron。普通 SDR 显示器直接拷贝 BGRA8。更改屏幕的 HDR 模式或 SDR 内容亮度后，重新发起连接可刷新采集配置。
+HDR 显示器使用 FP16 采集。转换在 GPU 中按该屏的 Windows SDR 白位归一化，再以带明确色彩标记的限幅 I420 交给编码器。普通 SDR 显示器继续共享 BGRA8 纹理。更改屏幕的 HDR 模式或 SDR 内容亮度后，重新发起连接可刷新采集配置。
+
+开启 Windows HDR 的目标显示器可将 FP16 scRGB 转换为限幅 BT.2020/PQ 的 10 位画面。Android 请求 HDR 时，`uu-hdr-media` 通过已授权的远控通道完成视频协商，使用 `--hdr-hevc <bps> --hdr-height <720|1080>` 启动采集并由 Windows Media Foundation 硬件编码器输出 HEVC Main 10。视频保持源画面比例，最高 1080p60，经 WebRTC SRTP 发送。手机呈现 HDR 后，SDR 视频以低码率保持待命供回退。现有防窥遮罩仍由 Windows 排除于屏幕采集。
+
+开发模式 `--hdr-readback` 输出 I420P10。`ready.width/height` 是源尺寸，`ready.hdrWidth/hdrHeight` 是帧尺寸。读完每帧的 `hdrWidth × hdrHeight × 3` 字节后发送 `ack 0 <sequence>`。`--hdr-hevc` 模式每帧的 JSON 头含 `bytes`，后接对应长度的 Annex B 码流，沿用同一个帧确认命令。
 
 ## 构建
 
@@ -38,7 +42,7 @@ Electron 主进程通过 `spawn` 提供 `--parent <PID> --monitor-x <x> --monito
 可独立测试帧率逻辑和 HDR 画面转换。
 
 ```powershell
-cmake --build windows/build/native-capture --config Release --target capture-frame-pacer-test capture-hdr-to-sdr-test
+cmake --build windows/build/native-capture --config Release --target capture-frame-pacer-test capture-hdr-to-sdr-test capture-hdr-readback-test
 ctest --test-dir windows/build/native-capture -C Release --output-on-failure
 ```
 

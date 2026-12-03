@@ -200,10 +200,11 @@ test('locking an established host releases desktop capture and restores media on
   assert.equal(JSON.stringify(messages), '[{"type":"secure-desktop-state","locked":false}]');
 });
 
-function fixture(maxFps) {
+function fixture(maxFps, readbackOnHdr = false) {
   const child = new EventEmitter();
   child.stdin = new PassThrough();
   child.stdout = new PassThrough();
+  if (readbackOnHdr) child.stderr = new PassThrough();
   const commands = [];
   const imports = [];
   const send = [];
@@ -215,6 +216,8 @@ function fixture(maxFps) {
   const worker = openNativeCapture({
     binary: 'capture.exe',
     maxFps,
+    readbackOnHdr,
+    readbackFrame: readbackOnHdr ? () => assert.fail('SDR capture must keep shared textures') : undefined,
     bounds: { x: -1920, y: 0, ...size },
     target: { frame: {}, token: 'guard' },
     start: (_binary, options) => { args = options; return child; },
@@ -236,6 +239,64 @@ function fixture(maxFps) {
   return { child, commands, imports, send, cursors, worker, emit, args,
     failures: () => failures, revoke: () => { allowed = false; } };
 }
+
+test('HDR detection keeps the zero-copy texture path for SDR monitors', async () => {
+  const f = fixture(60, true);
+  f.emit({ ...ready, hdrDisplay: false, readback: false }, packet);
+  assert.equal(await f.worker.configured, true);
+  assert.equal(f.imports.length, 1);
+  f.send[0].resolve();
+  assert.equal(await f.worker.started, true);
+  assert.equal(f.failures(), 0);
+  f.worker.stop();
+});
+
+test('HDR capture selects I420 readback without delaying the independent cursor', async () => {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough()
+  });
+  const cursors = [];
+  const frames = [];
+  const commands = [];
+  let allowed = true;
+  child.stdin.on('data', (chunk) => commands.push(chunk.toString()));
+  const worker = openNativeCapture({
+    binary: 'capture.exe', bounds: { x: 0, y: 0, width: 4, height: 4 }, target: {},
+    start: (_binary, args, options) => {
+      assert.deepEqual(options.stdio, ['pipe', 'pipe', 'pipe']);
+      assert.equal(args.at(-1), '--readback-on-hdr');
+      return child;
+    },
+    available: () => allowed, failed: () => assert.fail('capture unexpectedly failed'),
+    cursorChanged: (sample) => cursors.push(sample),
+    readbackOnHdr: true,
+    readbackFrame: ({ sequence, pixels }) => frames.push([sequence, Buffer.from(pixels)])
+  });
+  const position = { type: 'cursor', visible: true, x: 0.5, y: 0.5, shape: 'arrow' };
+  const cursor = JSON.stringify(position);
+  child.stderr.write(cursor.slice(0, 20));
+  child.stderr.write(cursor.slice(20) + '\r\n');
+  assert.equal(cursors.length, 1);
+  child.stdout.write(JSON.stringify({ type: 'ready', x: 0, y: 0, width: 4, height: 4, hdrDisplay: true, readback: true }) + '\n');
+  assert.equal(await worker.configured, true);
+  child.stdout.write('{"type":"readback","sequence":1,"timestampUs":1000}\n');
+  child.stdout.write(Buffer.alloc(8, 10));
+  child.stderr.write(JSON.stringify({ ...position, x: 0.75 }) + '\r\n');
+  assert.deepEqual(cursors.map((sample) => sample.x), [0.5, 0.75]);
+  assert.equal(frames.length, 0);
+  child.stdout.write(Buffer.alloc(16, 10));
+  assert.deepEqual(frames, [[1, Buffer.alloc(24, 10)]]);
+  assert.equal(worker.acknowledgeReadback(1), true);
+  assert.equal(await worker.started, true);
+  child.stdout.write('{"type":"readback","sequence":2,"timestampUs":2000}\n');
+  child.stdout.write(Buffer.alloc(24, 20));
+  assert.deepEqual(frames, [[1, Buffer.alloc(24, 10)], [2, Buffer.alloc(24, 20)]]);
+  assert.deepEqual(commands, ['ack 0 1\n']);
+  allowed = false;
+  child.stderr.write(JSON.stringify({ ...position, x: 1 }) + '\r\n');
+  assert.equal(cursors.length, 2);
+  worker.stop();
+});
 
 test('capture starts at its session cap and accepts distinct supported rates only while authorized', () => {
   const automatic = fixture();
@@ -287,6 +348,7 @@ test('transfers the newest waiting frame and acknowledges borrowed slots only af
   assert.equal(f.worker.usable(), true);
   assert.equal(f.imports[0].released, true);
   assert.deepEqual(f.imports.map(({ textureInfo }) => textureInfo.timestamp), [2000, 2400]);
+  assert.deepEqual(f.imports[0].textureInfo.colorSpace, { primaries: 'bt709', transfer: 'srgb', matrix: 'rgb', range: 'full' });
   assert.deepEqual(f.commands, ['ack 1 2\n']);
   f.imports[0].allReferencesReleased();
   f.send[1].resolve();

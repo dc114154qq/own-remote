@@ -12,14 +12,16 @@ fs.mkdirSync(buildDir, { recursive: true });
 const output = path.join(buildDir, 'RemoteInput.exe');
 const result = spawnSync(compiler, [
   '/nologo', '/optimize+', '/platform:x64', '/target:exe',
-  '/define:REMOTE_APP_LAUNCH,REMOTE_DISPLAY_MODES,REMOTE_OUTPUT_MUTE,REMOTE_VIRTUAL_DISPLAY,REMOTE_GAMEPAD,REMOTE_DISK_MOUNT',
+  '/r:Microsoft.CSharp.dll',
+  '/define:REMOTE_APP_LAUNCH,REMOTE_DISPLAY_MODES,REMOTE_OUTPUT_MUTE,REMOTE_VIRTUAL_DISPLAY,REMOTE_GAMEPAD,REMOTE_DISK_MOUNT,REMOTE_ADMIN_MOUSE',
   '/out:' + output,
   path.join(__dirname, 'app', 'RemoteInput.cs'),
+  path.join(__dirname, 'app', 'RemoteAdminMouse.cs'),
   path.join(__dirname, 'app', 'RemoteAppLaunch.cs'),
   path.join(__dirname, 'app', 'RemoteDisplayModes.cs'),
   path.join(__dirname, 'app', 'RemoteOutputMute.cs'),
   path.join(__dirname, 'app', 'RemoteVirtualDisplay.cs'),
-  path.join(__dirname, 'app', 'RemotePrivacyDisplay.cs'),
+  path.join(__dirname, 'app', 'RemotePrivacyCurtain.cs'),
   path.join(__dirname, 'app', 'RemoteGamepad.cs'),
   path.join(__dirname, 'app', 'RemoteDiskMount.cs')
 ], { stdio: 'inherit' });

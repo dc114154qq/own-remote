@@ -3,11 +3,9 @@
 const { contextBridge, ipcRenderer, sharedTexture, webUtils } = require('electron');
 
 let nativeCapture;
-let pendingPrivacyCapture;
 
 function captureForToken(token) {
   if (nativeCapture?.token === token) return nativeCapture;
-  if (pendingPrivacyCapture?.token === token) return pendingPrivacyCapture;
 }
 
 function stopNativeCapture(run, reason) {
@@ -15,8 +13,7 @@ function stopNativeCapture(run, reason) {
   if (nativeCapture === run) {
     nativeCapture = undefined;
     run.sink.srcObject = null;
-  } else if (pendingPrivacyCapture === run) pendingPrivacyCapture = undefined;
-  else return;
+  } else return;
   clearTimeout(run.deadline);
   run.ready(false);
   run.track.stop();
@@ -52,8 +49,9 @@ ipcRenderer.on('remote:native-capture-readback', async (_event, { token, sequenc
   if (!run) return;
   let frame;
   try {
+    // The native converter produces limited-range BT.601 I420 from the tone-mapped SDR image.
     frame = new VideoFrame(pixels, { format: 'I420', codedWidth: width, codedHeight: height, timestamp: timestampUs,
-      colorSpace: { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false } });
+      colorSpace: { primaries: 'bt709', transfer: 'iec61966-2-1', matrix: 'smpte170m', fullRange: false } });
     await run.writer.write(frame);
     if (captureForToken(token) === run) {
       clearTimeout(run.deadline);
@@ -64,8 +62,8 @@ ipcRenderer.on('remote:native-capture-readback', async (_event, { token, sequenc
   finally { frame?.close(); }
 });
 
-function prepareNativeCapture(id, privacy = false) {
-  if (pendingPrivacyCapture || (!privacy && nativeCapture) || !sharedTexture || typeof MediaStreamTrackGenerator !== 'function') return null;
+function prepareNativeCapture(id) {
+  if (nativeCapture || !sharedTexture || typeof MediaStreamTrackGenerator !== 'function') return null;
   const sink = document.getElementById('native-capture-track');
   if (!sink) return null;
   const track = new MediaStreamTrackGenerator({ kind: 'video' });
@@ -74,11 +72,8 @@ function prepareNativeCapture(id, privacy = false) {
   let ready;
   const first = new Promise((resolve) => { ready = resolve; });
   const run = { id, sink, track, writer, token, ready, first, writing: false, bitmaps: new Map() };
-  if (privacy) pendingPrivacyCapture = run;
-  else {
-    nativeCapture = run;
-    sink.srcObject = new MediaStream([track]);
-  }
+  nativeCapture = run;
+  sink.srcObject = new MediaStream([track]);
   return run;
 }
 
@@ -101,29 +96,6 @@ async function startNativeCapture(id, display) {
   stopNativeCapture(run);
   await ipcRenderer.invoke('remote:native-capture-stop', { id, token }).catch(() => {});
   return null;
-}
-
-async function privacyCapture(channel, id, value, useNative) {
-  const run = useNative ? prepareNativeCapture(id, true) : null;
-  let started = false;
-  try {
-    const route = await ipcRenderer.invoke(channel, { id, ...value, captureToken: run?.token });
-    if (!run) return route;
-    if (route?.native && pendingPrivacyCapture === run) {
-      stopNativeCapture(nativeCapture);
-      pendingPrivacyCapture = undefined;
-      nativeCapture = run;
-      run.sink.srcObject = new MediaStream([run.track]);
-      started = true;
-      return { ...route, native: nativeResult(run, route.native) };
-    }
-    return route?.display ? { ...route, native: null } : route;
-  } finally {
-    if (run && !started) {
-      stopNativeCapture(run);
-      await ipcRenderer.invoke('remote:native-capture-stop', { id, token: run.token }).catch(() => {});
-    }
-  }
 }
 
 ipcRenderer.on('remote:native-capture-failed', (_event, token) => {
@@ -173,6 +145,9 @@ window.addEventListener('drop', (event) => {
 
 contextBridge.exposeInMainWorld('remote', Object.freeze({
   startNativeCapture,
+  startHdrMedia: (value) => ipcRenderer.invoke('remote:hdr-media-start', value),
+  answerHdrMedia: (value) => ipcRenderer.invoke('remote:hdr-media-answer', value),
+  stopHdrMedia: (value) => ipcRenderer.invoke('remote:hdr-media-stop', value),
   setNativeCaptureFrameRate: (value) => ipcRenderer.invoke('remote:native-capture-rate', value),
   readNativeCursor: (token) => nativeCapture && nativeCapture.token === token ? nativeCapture.cursor ?? null : null,
   readNativeCursorBitmap: (token, id) => nativeCapture?.token === token && typeof id === 'string' ? nativeCapture.bitmaps.get(id) ?? null : null,
@@ -212,10 +187,7 @@ contextBridge.exposeInMainWorld('remote', Object.freeze({
   setSessionMiniOpacity: (id, opacity) => ipcRenderer.invoke('remote:session-mini-opacity', { id, opacity }),
   setPreviewWindowOptions: (value) => ipcRenderer.invoke('remote:preview-window-options', value),
   toggleAllWindows: () => ipcRenderer.invoke('remote:toggle-all-windows'),
-  privacy: (id, enabled, remotely, useNative) => privacyCapture('remote:privacy', id, { enabled, remotely }, useNative),
-  finishPrivacy: (id, switched, useNative) => privacyCapture('remote:privacy-finish', id, { switched }, useNative),
-  downloadPrivacyDriver: () => ipcRenderer.invoke('remote:download-privacy-driver'),
-  authorizePrivacyDriver: () => ipcRenderer.invoke('remote:authorize-privacy-driver'),
+  privacy: (id, enabled, remotely) => ipcRenderer.invoke('remote:privacy', { id, enabled, remotely }),
   privacySettings: (value) => ipcRenderer.invoke('remote:privacy-settings', value),
   setWolRelayAllowed: (allowed) => ipcRenderer.invoke('remote:wol-relay-allowed', allowed),
   wakeRelay: (relayPeer, mac) => ipcRenderer.invoke('remote:wake-relay', { relayPeer, mac }),

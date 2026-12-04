@@ -4,7 +4,7 @@
 
 HDR 显示器使用 FP16 采集。转换在 GPU 中按该屏的 Windows SDR 白位归一化，再以带明确色彩标记的限幅 I420 交给编码器。普通 SDR 显示器继续共享 BGRA8 纹理。更改屏幕的 HDR 模式或 SDR 内容亮度后，重新发起连接可刷新采集配置。
 
-开启 Windows HDR 的目标显示器可将 FP16 scRGB 转换为限幅 BT.2020/PQ 的 10 位画面。Android 请求 HDR 时，`uu-hdr-media` 通过已授权的远控通道完成视频协商，使用 `--hdr-hevc <bps> --hdr-height <720|1080|1440|2160>` 启动采集并由 Windows Media Foundation 硬件编码器输出 HEVC Main 10。分辨率由画质设置、源尺寸和手机解码能力共同限制，视频保持源比例，经 WebRTC SRTP 发送。1080p 及以下使用 Main Tier Level 4.1，较高分辨率用 Main Tier Level 5.1，码率受对应级别限制。手机呈现 HDR 后，SDR 视频保持待命供回退。防窥遮罩由 Windows 排除于屏幕采集。
+开启 Windows HDR 的目标显示器可将 FP16 scRGB 转换为限幅 BT.2020/PQ 的 10 位画面。Android 请求 HDR 时，`uu-hdr-media` 通过已授权的远控通道完成视频协商，使用 `--hdr-hevc <bps> --hdr-height <720|1080|1440|2160>` 启动采集并由 Windows Media Foundation 硬件编码器输出 HEVC Main 10。分辨率由画质设置、源尺寸和手机解码能力共同限制，视频保持源比例，经 WebRTC SRTP 发送。1080p 及以下使用 Main Tier Level 4.1，较高分辨率用 Main Tier Level 5.1，码率受对应级别限制。手机呈现 HDR 后，SDR 视频保持待命供回退。防窥使用全屏色彩变换遮黑本机输出，Windows Graphics Capture 仍可取得原始帧。
 
 开发模式 `--hdr-readback` 输出 I420P10。`ready.width/height` 是源尺寸，`ready.hdrWidth/hdrHeight` 是帧尺寸。读完每帧的 `hdrWidth × hdrHeight × 3` 字节后发送 `ack 0 <sequence>`。`--hdr-hevc` 模式每帧的 JSON 头含 `bytes`，后接对应长度的 Annex B 码流，沿用同一个帧确认命令。
 

@@ -5,6 +5,7 @@ const { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPa
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFile, spawn, spawnSync } = require('node:child_process');
+const { createInterface } = require('node:readline');
 const { pathToFileURL } = require('node:url');
 const WebSocket = require('ws');
 const { FileTransfer } = require('./file-transfer');
@@ -105,6 +106,9 @@ let controllerRecovery;
 let hostRecovery;
 let inputHelper;
 let inputDrain;
+let startupAdminMouse;
+let startupAdminMouseConsent;
+let startupAdminMouseAttempted = false;
 let protectedDialogActive = false;
 let hostAppDialogActive = false;
 let displayModeConsentActive = false;
@@ -1066,15 +1070,22 @@ async function beginPrivacyChange(session, enabled, remotely) {
 
 function updateTrayMenu() {
   if (!tray) return;
-  const elevatedMouse = inputHelper?.adminMouse === true;
+  const elevatedMouse = inputHelper?.adminMouse === true || defaultAdminMouse(active);
   tray.setToolTip('Own Remote · ' + (allowHosting ? '已开启被控' : '未开启被控'));
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示主窗口', click: () => { if (win && !win.isDestroyed()) { win.show(); win.focus(); } } },
     { label: allowHosting ? '被控状态：已开启' : '被控状态：已关闭', enabled: false },
+    { label: '启动时授权管理员鼠标', type: 'checkbox', checked: profile?.adminMouseAtStartup === true,
+      enabled: !clientLocked() && !windowsSessionLocked && !startupAdminMouseConsent,
+      click: (item) => void setStartupAdminMouse(item.checked) },
     { label: elevatedMouse ? '撤销管理员窗口鼠标授权' : '允许远程鼠标点击管理员窗口',
       visible: elevatedMouse || adminMouseSession(active), click: () => {
-        if (inputHelper?.adminMouse) stopInput();
-        else void authorizeAdminMouse();
+        if (!adminMouseSession(active)) return;
+        if (elevatedMouse || startupAdminMouse) {
+          active.startupAdminMouseRevoked = elevatedMouse;
+          stopInput();
+          updateTrayMenu();
+        } else void authorizeAdminMouse();
       } },
     { type: 'separator' },
     { label: '恢复本机声音', visible: hostOutputMute?.muted === true, click: () => {
@@ -1697,7 +1708,10 @@ function stopInput() {
   if (!inputHelper) return;
   const helper = inputHelper;
   inputHelper = undefined;
-  if (helper.stdin.writable) helper.stdin.end('release\n');
+  if (helper.stdin.writable) {
+    if (helper === startupAdminMouse) drainStartupAdminMouse(helper);
+    else helper.stdin.end('release\n');
+  }
   if (helper.adminMouse) updateTrayMenu();
 }
 
@@ -3153,13 +3167,16 @@ async function launchSessionApp(value) {
   }
 }
 
-function attachInputHelper(helper) {
-  inputHelper = helper;
+function trackInputDrain(closed) {
   const previousDrain = inputDrain;
-  const closed = new Promise((resolve) => helper.once('close', () => resolve(true)));
-  const drain = previousDrain ? Promise.all([previousDrain, closed]).then(() => true) : closed;
+  const drain = previousDrain ? Promise.all([previousDrain, closed]).then((results) => results.every(Boolean)) : closed;
   inputDrain = drain;
   void drain.then(() => { if (inputDrain === drain) inputDrain = undefined; });
+}
+
+function attachInputHelper(helper) {
+  inputHelper = helper;
+  trackInputDrain(new Promise((resolve) => helper.once('close', () => resolve(true))));
   const forget = () => {
     if (inputHelper !== helper) return;
     inputHelper = undefined;
@@ -3174,14 +3191,63 @@ function attachInputHelper(helper) {
 }
 
 function startInputHelper() {
+  if (defaultAdminMouse(active)) {
+    inputHelper = startupAdminMouse;
+    return;
+  }
   attachInputHelper(spawn(inputHelperPath(), [], { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true }));
 }
 
 function adminMouseSession(session) {
   return Boolean(session && session === active && session.role === 'host' && session.established && session.authorized &&
-    ready && allowHosting && !hostingPaused && !session.fileOnly && !session.tcpOnly && !session.secureDesktop &&
+    ready && allowHosting && !hostingPaused && !windowsSessionLocked && !session.fileOnly && !session.tcpOnly && !session.secureDesktop &&
     !session.viewOnlyOverride && !session.restartPending && !session.virtualTopologyChanging && !clientLocked() &&
     session.permission.includes('input') && profile.trustedControllers[session.peer]?.permissions?.includes('input'));
+}
+
+function defaultAdminMouse(session) {
+  return Boolean(startupAdminMouse?.stdin.writable && adminMouseSession(session) && !session.startupAdminMouseRevoked);
+}
+
+function watchStartupAdminMouse(helper) {
+  const replies = createInterface({ input: helper.stdout, crlfDelay: Infinity });
+  replies.on('line', (line) => {
+    if (line === 'drained') helper.finishDrain?.(true);
+  });
+  helper.once('close', () => {
+    replies.close();
+    helper.finishDrain?.(false);
+    if (inputHelper === helper) inputHelper = undefined;
+    if (startupAdminMouse !== helper) return;
+    startupAdminMouse = undefined;
+    updateTrayMenu();
+  });
+}
+
+function drainStartupAdminMouse(helper) {
+  const drained = new Promise((resolve) => {
+    const timeout = setTimeout(() => {
+      helper.finishDrain(false);
+      helper.kill();
+    }, 1000);
+    helper.finishDrain = (released) => {
+      clearTimeout(timeout);
+      helper.finishDrain = undefined;
+      resolve(released);
+    };
+    helper.stdin.write('drain\n');
+  });
+  trackInputDrain(drained);
+}
+
+function stopStartupAdminMouse() {
+  startupAdminMouseConsent?.abort();
+  const helper = startupAdminMouse;
+  if (!helper) return;
+  if (inputHelper === helper) stopInput();
+  startupAdminMouse = undefined;
+  if (helper.stdin.writable) helper.stdin.end();
+  updateTrayMenu();
 }
 
 function requestAdminMouseHelper(signal) {
@@ -3214,6 +3280,65 @@ function requestAdminMouseHelper(signal) {
     child.stdout.on('data', data);
     signal.addEventListener('abort', cancel, { once: true });
   });
+}
+
+async function setStartupAdminMouse(enabled) {
+  if (clientLocked() || stopping) return updateTrayMenu();
+  if (enabled) {
+    await authorizeStartupAdminMouse(true);
+    return;
+  }
+  stopStartupAdminMouse();
+  const next = { ...profile, adminMouseAtStartup: false };
+  try {
+    persistProfile(next);
+    profile = next;
+  } catch {
+    announce('notice', { message: '未能保存管理员鼠标启动设置。' });
+  }
+  updateTrayMenu();
+}
+
+async function authorizeStartupAdminMouse(savePreference) {
+  if (startupAdminMouse || startupAdminMouseConsent || stopping || windowsSessionLocked) return;
+  startupAdminMouseAttempted = true;
+  const consent = new AbortController();
+  startupAdminMouseConsent = consent;
+  updateTrayMenu();
+  const signal = AbortSignal.any([consent.signal, AbortSignal.timeout(60_000)]);
+  try {
+    const enabled = await showProtectedDialog(async () => {
+      const helper = await requestAdminMouseHelper(signal);
+      if (!helper?.stdin.writable || helper.exitCode !== null || helper.signalCode !== null || signal.aborted ||
+          stopping || windowsSessionLocked) {
+        helper?.kill();
+        return false;
+      }
+      try {
+        if (savePreference) {
+          const next = { ...profile, adminMouseAtStartup: true };
+          persistProfile(next);
+          profile = next;
+        }
+        startupAdminMouse = helper;
+        watchStartupAdminMouse(helper);
+        return true;
+      } catch (error) {
+        helper.kill();
+        throw error;
+      }
+    }, signal);
+    if (!enabled && !consent.signal.aborted) announce('notice', { message: '本次启动未授权管理员鼠标。' });
+  } catch {
+    announce('notice', { message: '管理员鼠标启动授权未生效。' });
+  } finally {
+    startupAdminMouseConsent = undefined;
+    updateTrayMenu();
+  }
+}
+
+function restoreStartupAdminMouse() {
+  if (profile?.adminMouseAtStartup === true && !startupAdminMouseAttempted) void authorizeStartupAdminMouse(false);
 }
 
 async function authorizeAdminMouse() {
@@ -3249,6 +3374,7 @@ async function authorizeAdminMouse() {
 
 function writeInputCommands(commands) {
   if (inputHelper?.adminMouse && !adminMouseSession(active)) stopInput();
+  if (!inputHelper && inputDrain) return false;
   if (!inputHelper) startInputHelper();
   const batch = commands.join('\n') + '\n';
   if (inputHelper?.stdin.writable && inputHelper.stdin.writableLength + Buffer.byteLength(batch) <= 16384) {
@@ -4088,8 +4214,8 @@ function bindIpc() {
     const session = findSession(id);
     if (!ready || !session || !(session.authenticated || session.authorized)) return false;
     const firstConnection = !session.established;
-    if (!session.established && !inputHelper && !inputDrain && canHostInput(id)) startInputHelper();
     session.established = true;
+    if (firstConnection && !inputHelper && !inputDrain && canHostInput(id)) startInputHelper();
     if (firstConnection && privacyScreen?.session === session && privacyScreen.enabled) applyPrivacyAutoMute(privacyScreen);
     clearTimeout(session.recoveryTimeout);
     if (session.role === 'host') updateTrayMenu();
@@ -4578,6 +4704,7 @@ async function resumeHosting(locked) {
   }
   updatePowerSaveBlocker();
   announce('display-change');
+  if (!locked) restoreStartupAdminMouse();
 }
 
 if (process.platform !== 'win32') app.exit(1);
@@ -4666,6 +4793,7 @@ app.whenReady().then(() => {
   powerMonitor.on('suspend', () => { pauseHosting('Windows 已暂停，会话已断开。'); updatePowerSaveBlocker(); });
   powerMonitor.on('unlock-screen', () => resumeHosting(false));
   powerMonitor.on('resume', () => resumeHosting(powerMonitor.getSystemIdleState(1) === 'locked'));
+  restoreStartupAdminMouse();
   connect();
 }).catch((error) => {
   dialog.showErrorBox('无法启动远程桌面', error.message);
@@ -4689,6 +4817,7 @@ app.on('before-quit', (event) => {
     powerBlockerId = null;
   }
   closeSession('本机正在退出。', true);
+  stopStartupAdminMouse();
   closeFileSession('本机正在退出。', true);
   closeHostDropWindow();
   if (bossShortcutAccelerator) {

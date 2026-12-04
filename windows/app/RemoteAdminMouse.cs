@@ -48,7 +48,12 @@ internal static partial class RemoteInput
                 if (new WindowsPrincipal(account).IsInRole(WindowsBuiltInRole.Administrator))
                 {
                     Console.WriteLine("ready");
-                    RunInputLoop(Console.In, Handle);
+                    RunInputLoop(Console.In, line =>
+                    {
+                        bool drain = line == "drain";
+                        Handle(drain ? "release" : line);
+                        if (drain) Console.WriteLine("drained");
+                    });
                     return 0;
                 }
 
@@ -73,12 +78,16 @@ internal static partial class RemoteInput
                         Console.WriteLine("ready");
                         RunInputLoop(Console.In, line =>
                         {
-                            if (line == "release" || IsMouseCommand(line))
+                            bool drain = line == "drain";
+                            bool mouse = IsMouseCommand(line);
+                            string command = drain ? "release" : line;
+                            if (command == "release" || mouse)
                             {
-                                output.WriteLine(line);
+                                output.WriteLine(command);
                                 if (input.ReadLine() != "ok") throw new IOException();
                             }
-                            if (!IsMouseCommand(line)) Handle(line);
+                            if (!mouse) Handle(command);
+                            if (drain) Console.WriteLine("drained");
                         });
                     }
                 }

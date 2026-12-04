@@ -70,9 +70,13 @@ func (p *mediaPipe) read(record byte, maximum uint32) ([]byte, error) {
 }
 
 func newPeer(config configuration) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP, *webrtc.RTPSender, error) {
+	level := "123"
+	if config.Height > 1080 || config.Bitrate > 20_000_000 {
+		level = "153"
+	}
 	capability := webrtc.RTPCodecCapability{
 		MimeType: webrtc.MimeTypeH265, ClockRate: 90000,
-		SDPFmtpLine: "level-id=123;profile-id=2;tier-flag=0;tx-mode=SRST",
+		SDPFmtpLine: "level-id=" + level + ";profile-id=2;tier-flag=0;tx-mode=SRST",
 		RTCPFeedback: []webrtc.RTCPFeedback{
 			{Type: "nack"},
 			{Type: "nack", Parameter: "pli"},
@@ -135,7 +139,7 @@ func (p *mediaPipe) run() error {
 	if err = json.Unmarshal(body, &config); err != nil || len(config.Servers) > 8 ||
 		config.X < -65536 || config.X > 65536 || config.Y < -65536 || config.Y > 65536 ||
 		config.FPS < 1 || config.FPS > 60 || config.Bitrate < 500000 || config.Bitrate > 80000000 ||
-		(config.Height != 720 && config.Height != 1080) {
+		(config.Height != 720 && config.Height != 1080 && config.Height != 1440 && config.Height != 2160) {
 		return errors.New("invalid HDR ICE configuration")
 	}
 	ctx, cancel := context.WithCancel(context.Background())

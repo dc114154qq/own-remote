@@ -70,7 +70,8 @@ bool parseNumber(std::string_view value, T& destination) {
 bool parseOptions(int argc, char** argv, Options& options) {
     unsigned supplied = 0;
     if (argc == 13 && std::string_view(argv[9]) == "--hdr-hevc" && std::string_view(argv[11]) == "--hdr-height") {
-        if (!parseNumber(argv[12], options.hdrHeight) || (options.hdrHeight != 720 && options.hdrHeight != 1080)) return false;
+        if (!parseNumber(argv[12], options.hdrHeight) ||
+            (options.hdrHeight != 720 && options.hdrHeight != 1080 && options.hdrHeight != 1440 && options.hdrHeight != 2160)) return false;
         argc -= 2;
     }
     if (argc == 11 && std::string_view(argv[9]) == "--hdr-hevc") {

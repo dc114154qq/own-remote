@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 const { autoQuality, defaultVideoFrameRate, maxCustomBitrateKbps, qualityResolutions, verifiedQuality, usesAutoQuality,
-  startupVideoQuality, confirmedStartupQuality, videoQualityChoice, updateVideoQualityChoice, presetBitrateLimit,
+  startupVideoQuality, confirmedStartupQuality, videoQualityChoice, updateVideoQualityChoice, presetBitrateLimit, hdrStreamSettings,
   verifiedQualityPreference, controllerQualityForHost, customBitrateCapability, customBitrateProgress, customBitrateAt,
   inspectColorNegotiation, formatColorFeedback, makeQualityRequests, automaticResolutionAfterSlowFrames } = require('../app/video-quality');
 
@@ -120,6 +120,17 @@ test('the extracted Windows and Android preset table selects by pixel area and F
   assert.equal(usesAutoQuality(preset), false);
   assert.equal(verifiedQuality({ ...preset, preset: 'constructor' }), undefined);
   assert.equal(verifiedQuality({ ...preset, bitrateKbps: 30_000 }), undefined);
+});
+
+test('HDR bitrate uses the actual source dimensions and receiver resolution limit', () => {
+  assert.deepEqual(hdrStreamSettings({ preset: 'bluray' }, 2560, 1440, 2160),
+    { fps: 60, bitrate: 38_000_000, height: 2160 });
+  assert.deepEqual(hdrStreamSettings({ preset: 'hd', height: 1440 }, 2560, 1440, 1080),
+    { fps: 60, bitrate: 13_300_000, height: 1080 });
+  assert.deepEqual(hdrStreamSettings({ preset: 'hd', height: 1440, fps: 30 }, 1440, 2560, 1440),
+    { fps: 30, bitrate: 11_400_000, height: 1440 });
+  assert.deepEqual(hdrStreamSettings({ bitrateKbps: 50000 }, 3840, 2160, 2160),
+    { fps: 60, bitrate: 40_000_000, height: 2160 });
 });
 
 test('remembered encoding limits apply before the signed answer and a refused preset falls back', async () => {

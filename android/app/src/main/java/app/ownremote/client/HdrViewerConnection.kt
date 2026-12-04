@@ -193,7 +193,7 @@ internal class HdrViewerConnection(
     }
 
     companion object {
-        private val main10 = VideoCodecInfo("H265", mapOf("profile-id" to "2", "level-id" to "123",
+        private val main10 = VideoCodecInfo("H265", mapOf("profile-id" to "2", "level-id" to "153",
             "tier-flag" to "0", "tx-mode" to "SRST"), emptyList())
     }
 }

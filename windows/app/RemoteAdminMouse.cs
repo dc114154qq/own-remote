@@ -7,6 +7,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 
 internal static partial class RemoteInput
 {
@@ -63,16 +64,17 @@ internal static partial class RemoteInput
                 using (var child = Process.Start(new ProcessStartInfo(self.MainModule.FileName, arguments)
                     { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden,
                         WorkingDirectory = Environment.SystemDirectory }))
-                using (var pipe = new NamedPipeClientStream(".", AdminMousePipe + name, PipeDirection.InOut,
-                    PipeOptions.None, TokenImpersonationLevel.Identification))
+                using (var pipe = new NamedPipeClientStream(".", AdminMousePipe + name,
+                    PipeAccessRights.ReadWrite | PipeAccessRights.ReadPermissions | PipeAccessRights.Synchronize,
+                    PipeOptions.None, TokenImpersonationLevel.Identification, HandleInheritability.None))
                 {
                     if (child == null) return 1;
                     pipe.Connect(5000);
                     uint pid;
                     if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out pid) || pid != (uint)child.Id) return 1;
                     if (!AdminMouseAdministrators.Equals(pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier)))) return 1;
-                    using (var output = new StreamWriter(pipe) { AutoFlush = true })
-                    using (var input = new StreamReader(pipe))
+                    using (var input = new StreamReader(pipe, Encoding.UTF8, true, 512, true))
+                    using (var output = new StreamWriter(pipe, new UTF8Encoding(false), 512, true) { AutoFlush = true })
                     {
                         if (input.ReadLine() != "ready") return 1;
                         Console.WriteLine("ready");
@@ -134,8 +136,8 @@ internal static partial class RemoteInput
                     uint pid, session;
                     if (!GetNamedPipeClientProcessId(handle, out pid) || pid != wantedPid ||
                         !GetNamedPipeClientSessionId(handle, out session) || session != (uint)self.SessionId) return 1;
-                    using (var input = new StreamReader(pipe))
-                    using (var output = new StreamWriter(pipe) { AutoFlush = true })
+                    using (var input = new StreamReader(pipe, Encoding.UTF8, true, 512, true))
+                    using (var output = new StreamWriter(pipe, new UTF8Encoding(false), 512, true) { AutoFlush = true })
                     {
                         output.WriteLine("ready");
                         RunInputLoop(input, line =>

@@ -968,12 +968,14 @@ internal class RemoteSession(
 
     private fun requestHdrViewer() {
         if (!preferHdr || hdrSurface == null || hdrRequest != null || !hdrRouteReady()) return
-        if (hdrDecoderName() == null) {
+        val decoder = hdrDecoderName()
+        if (decoder == null) {
             onHdrStatus("手机当前不支持 HDR10 显示或 Main 10 硬解，当前为 SDR")
             return
         }
         val request = randomId(16)
-        if (sendHdr(JSONObject().put("type", "hdr-media-start").put("request", request))) {
+        if (sendHdr(JSONObject().put("type", "hdr-media-start").put("request", request)
+                .put("maxHeight", main10HdrMaxHeight(decoder)))) {
             hdrRequest = request
             onHdrStatus("正在协商 HDR，当前为 SDR")
             main.postDelayed(hdrDeadline, 7_000)

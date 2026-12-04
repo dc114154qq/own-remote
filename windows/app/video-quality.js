@@ -54,6 +54,21 @@ function presetBitrateLimit(preset, width, height, fps) {
   return Math.round(rows[row][column] * 950_000);
 }
 
+function hdrStreamSettings(quality, sourceWidth, sourceHeight, maxHeight) {
+  const fps = Math.min(60, quality.fps || defaultVideoFrameRate);
+  const height = Math.min(quality.height || maxHeight, maxHeight);
+  const width = qualityResolutions.get(height);
+  const shortSide = Math.min(sourceWidth, sourceHeight);
+  const longSide = Math.max(sourceWidth, sourceHeight);
+  const scale = Math.max(1, longSide / width, shortSide / height);
+  const encodedWidth = Math.floor(sourceWidth / scale / 2) * 2;
+  const encodedHeight = Math.floor(sourceHeight / scale / 2) * 2;
+  const preset = presetBitrateLimit(quality.preset, encodedWidth, encodedHeight, fps);
+  // Bound the target bitrate to the Main-tier level advertised by the HDR peer.
+  const bitrate = Math.min(maxHeight > 1080 ? 40_000_000 : 20_000_000, preset ?? (quality.bitrateKbps || 12000) * 1000);
+  return { fps, bitrate, height };
+}
+
 function verifiedQuality(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const { width, height, fps, bitrateKbps, preset } = value;
@@ -264,7 +279,7 @@ function makeQualityRequests() {
 
 if (typeof module !== 'undefined') module.exports = {
   qualityResolutions, qualityFrameRates, defaultVideoFrameRate, maxCustomBitrateKbps, autoQuality, qualityId,
-  verifiedQuality, usesAutoQuality, presetBitrateLimit, automaticResolutionAfterSlowFrames,
+  verifiedQuality, usesAutoQuality, presetBitrateLimit, hdrStreamSettings, automaticResolutionAfterSlowFrames,
   initialCustomBitrateKbps, customBitrateCapability, customBitrateProgress, customBitrateAt,
   verifiedQualityPreference, controllerQualityForHost,
   startupVideoQuality, confirmedStartupQuality,

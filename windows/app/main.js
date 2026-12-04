@@ -26,7 +26,7 @@ const { HOST_APPS_LIMIT, isHostAppId, isExecutablePath, appLabel, hostApplicatio
 const { openDisplayModeGuardian, isDisplayModeSize, screenModeCatalog } = require('./display-modes');
 const { validMiniOpacity, enterMiniWindow, restoreMiniWindow } = require('./mini-window');
 const { verifiedQuality, startupVideoQuality, confirmedStartupQuality, videoQualityChoice, updateVideoQualityChoice,
-  maxCustomBitrateKbps, customBitrateCapability, verifiedQualityPreference } = require('./video-quality');
+  maxCustomBitrateKbps, customBitrateCapability, verifiedQualityPreference, hdrStreamSettings } = require('./video-quality');
 const { readLocalShortcuts, validateLocalShortcuts } = require('./local-shortcuts');
 const { createClientLock } = require('./client-lock');
 const { readRemoteFolderConfig, publicRemoteFolderConfig, verifyRemoteFolder, createRemoteFolderBrowser } = require('./remote-folder-storage');
@@ -1071,10 +1071,13 @@ async function beginPrivacyChange(session, enabled, remotely) {
 function updateTrayMenu() {
   if (!tray) return;
   const elevatedMouse = inputHelper?.adminMouse === true || defaultAdminMouse(active);
-  tray.setToolTip('Own Remote · ' + (allowHosting ? '已开启被控' : '未开启被控'));
+  const mouseStatus = startupAdminMouse?.stdin.writable || inputHelper?.adminMouse
+    ? '管理员鼠标已授权' : '管理员鼠标未授权';
+  tray.setToolTip('Own Remote · ' + (allowHosting ? '已开启被控' : '未开启被控') + ' · ' + mouseStatus);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '显示主窗口', click: () => { if (win && !win.isDestroyed()) { win.show(); win.focus(); } } },
     { label: allowHosting ? '被控状态：已开启' : '被控状态：已关闭', enabled: false },
+    { label: mouseStatus, enabled: false },
     { label: '启动时授权管理员鼠标', type: 'checkbox', checked: profile?.adminMouseAtStartup === true,
       enabled: !clientLocked() && !windowsSessionLocked && !startupAdminMouseConsent,
       click: (item) => void setStartupAdminMouse(item.checked) },
@@ -3374,6 +3377,7 @@ async function authorizeAdminMouse() {
 
 function writeInputCommands(commands) {
   if (inputHelper?.adminMouse && !adminMouseSession(active)) stopInput();
+  if (inputHelper && !inputHelper.adminMouse && defaultAdminMouse(active)) stopInput();
   if (!inputHelper && inputDrain) return false;
   if (!inputHelper) startInputHelper();
   const batch = commands.join('\n') + '\n';
@@ -4290,14 +4294,14 @@ function bindIpc() {
     stopSessionCapture(active, failed === true);
     return true;
   });
-  handle('remote:hdr-media-start', ({ id, request, relay, fps, bitrate, height } = {}) => {
+  handle('remote:hdr-media-start', ({ id, request, relay, quality, maxHeight = 1080 } = {}) => {
     const session = active;
+    quality = verifiedQuality(quality);
     if (!canShareScreen(session) || session.id !== id || !session.established || session.secureDesktop ||
         session.restartPending || session.hdrMedia || clientLocked() || process.env.UU_QA_DIR ||
         typeof request !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(request) ||
         typeof relay !== 'boolean' || relay !== (session.usingRelay === true) ||
-        !Number.isInteger(fps) || fps < 1 || fps > 60 || (height !== 720 && height !== 1080) ||
-        !Number.isInteger(bitrate) || bitrate < 500000 || bitrate > 80000000) return false;
+        !quality?.hdr || ![720, 1080, 1440, 2160].includes(maxHeight)) return false;
     const monitor = findDisplay(session.screen);
     if (!monitor) return false;
     const servers = relay ? session.relayServer && [session.relayServer] :
@@ -4307,13 +4311,14 @@ function bindIpc() {
       path.join(__dirname, '..', 'build', 'native-capture', 'Release', 'uu-hdr-media.exe');
     if (!fs.existsSync(binary)) return false;
     const [left, top, physicalWidth, physicalHeight] = physicalDisplayBounds(monitor);
+    const encoding = hdrStreamSettings(quality, physicalWidth, physicalHeight, maxHeight);
     const media = { request, display: session.screen };
     session.hdrMedia = media;
     try {
       media.worker = startHdrMedia({
         binary,
         configuration: { servers, relay, x: left + Math.floor(physicalWidth / 2),
-          y: top + Math.floor(physicalHeight / 2), fps, bitrate, height },
+          y: top + Math.floor(physicalHeight / 2), ...encoding },
         offer: (sdp) => {
           if (!canShareScreen(session) || session.hdrMedia !== media || media.display !== session.screen ||
               session.secureDesktop || session.restartPending) {

@@ -2421,18 +2421,16 @@ function stopHostHdrMedia(call, notify = true) {
 }
 
 async function beginHostHdrMedia(call, event) {
-  const { request } = event;
+  const { request, maxHeight = 1080 } = event;
   if (!call.establishedReported || !call.permissions.includes('view') || !call.lastQuality?.hdr ||
       call.restartInProgress || call.hostSecureDesktop || call.hdrMediaRequest ||
       performance.now() < (call.nextHdrMediaRequest || 0) ||
-      typeof request !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(request)) return;
+      typeof request !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(request) ||
+      ![720, 1080, 1440, 2160].includes(maxHeight)) return;
   call.nextHdrMediaRequest = performance.now() + 750;
   call.hdrMediaRequest = request;
-  const fps = Math.min(60, call.lastQuality.fps || 60);
-  const height = call.lastQuality.height === 720 ? 720 : 1080;
-  const preset = presetBitrateLimit(call.lastQuality.preset, height === 720 ? 1280 : 1920, height, fps);
-  const bitrate = Math.min(80000000, preset || (call.lastQuality.bitrateKbps || 12000) * 1000);
-  const started = await api.startHdrMedia({ id: call.id, request, relay: call.usingRelay === true, fps, bitrate, height })
+  const started = await api.startHdrMedia({ id: call.id, request, relay: call.usingRelay === true,
+    quality: call.lastQuality, maxHeight })
     .catch(() => false);
   if (!started && call.hdrMediaRequest === request) stopHostHdrMedia(call);
 }

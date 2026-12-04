@@ -30,6 +30,16 @@ internal fun main10HdrDecoder(display: Display?): String? {
     }.getOrNull()
 }
 
+internal fun main10HdrMaxHeight(name: String): Int = runCatching {
+    val caps = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.first { it.name == name }
+        .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC).videoCapabilities
+    when {
+        caps.areSizeAndRateSupported(3840, 2160, 60.0) -> 2160
+        caps.areSizeAndRateSupported(2560, 1440, 60.0) -> 1440
+        else -> 1080
+    }
+}.getOrDefault(1080)
+
 // The codec renders directly to the display surface, preserving HDR through Android's compositor.
 internal class HdrSurfaceDecoder(
     private val name: String,

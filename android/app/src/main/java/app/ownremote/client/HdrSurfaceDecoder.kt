@@ -56,7 +56,8 @@ internal class HdrSurfaceDecoder(
     override fun initDecode(settings: VideoDecoder.Settings, callback: VideoDecoder.Callback): VideoCodecStatus =
         if (surface.isValid && !released) VideoCodecStatus.OK else VideoCodecStatus.ERROR
 
-    override fun decode(frame: EncodedImage, info: VideoDecoder.DecodeInfo): VideoCodecStatus {
+    // WebRTC's JNI wrapper may pass null for the unused decode metadata.
+    override fun decode(frame: EncodedImage, info: VideoDecoder.DecodeInfo?): VideoCodecStatus {
         if (released || error) return VideoCodecStatus.ERROR
         val keyframe = frame.frameType == EncodedImage.FrameType.VideoFrameKey
         if (needsKeyframe && !keyframe) return VideoCodecStatus.ERROR

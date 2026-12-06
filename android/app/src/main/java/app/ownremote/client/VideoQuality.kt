@@ -61,14 +61,17 @@ internal data class VideoQuality(
         JSONObject().put("width", width).put("height", height).put("fps", fps).put("bitrateKbps", activeBitrateKbps)
             .apply { activePreset?.let { put("preset", it.wireName) } }
 
-    fun startupRequest(): JSONObject? =
-        if (height != 0 || fps != 0 || activeBitrateKbps != 0 || activePreset != null) encodingLimits() else null
+    fun startupRequest(allowHdr: Boolean = false): JSONObject? =
+        if (allowHdr && hdr) encodingLimits().put("hdr", true)
+        else if (height != 0 || fps != 0 || activeBitrateKbps != 0 || activePreset != null) encodingLimits()
+        else null
 
-    fun matchesStartupLimits(applied: JSONObject?): Boolean = applied != null && startupRequest() != null &&
+    fun matchesStartupLimits(applied: JSONObject?, allowHdr: Boolean = false): Boolean =
+        applied != null && startupRequest(allowHdr) != null &&
         applied.opt("width") == width && applied.opt("height") == height && applied.opt("fps") == fps &&
         applied.opt("bitrateKbps") == activeBitrateKbps && applied.opt("preset") == activePreset?.wireName &&
         (applied.opt("chroma444") == null || applied.opt("chroma444") == false) &&
-        (applied.opt("hdr") == null || applied.opt("hdr") == false)
+        (if (allowHdr && hdr) applied.opt("hdr") == true else applied.opt("hdr") == null || applied.opt("hdr") == false)
 
     companion object {
         val resolutions = listOf(0 to 0, 1280 to 720, 1920 to 1080, 2560 to 1440, 3840 to 2160)

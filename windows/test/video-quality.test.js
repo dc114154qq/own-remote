@@ -260,6 +260,41 @@ test('the controller skips a repeat only for confirmed startup limits on the ini
   }
 });
 
+test('the initial HDR worker gathers early and waits for the verified control route to send its offer', async () => {
+  const source = fs.readFileSync(require.resolve('../app/renderer.js'), 'utf8');
+  const media = source.slice(source.indexOf('async function beginHostHdrMedia('), source.indexOf('async function applyAutomaticFrameBudget('));
+  const established = source.slice(source.indexOf('function reportEstablished('), source.indexOf('async function switchToRelay('));
+  const call = { id: 'hdr-session', role: 'host', restartCount: 0, connectedOnce: true,
+    channel: { readyState: 'open' }, permissions: ['view'], lastQuality: { ...standard, hdr: true } };
+  const starts = [];
+  const messages = [];
+  let verified = false;
+  const { beginHostHdrMedia, sendHostHdrEvent, reportEstablished } = vm.runInNewContext(
+    `${media}\n${established}\n({ beginHostHdrMedia, sendHostHdrEvent, reportEstablished })`, {
+      current: call,
+      routeAllowed: () => verified,
+      performance: { now: () => 10 },
+      clearTimeout() {},
+      sendData: (_call, event) => { messages.push(event); return true; },
+      api: { startHdrMedia: async (event) => { starts.push(event); return true; }, established: async () => true }
+    });
+  const request = { request: 'abcdefghijklmnopqrstuv', maxHeight: 1440 };
+  await beginHostHdrMedia(call, request);
+  assert.equal(starts.length, 0);
+  await beginHostHdrMedia(call, request, true);
+  assert.equal(starts.length, 1);
+
+  const offer = { type: 'hdr-media-offer', request: request.request, sdp: 'example' };
+  sendHostHdrEvent(call, offer);
+  reportEstablished(call);
+  assert.deepEqual(messages, []);
+  verified = true;
+  reportEstablished(call);
+  await Promise.resolve();
+  assert.deepEqual(messages, [offer]);
+  assert.equal(call.pendingHdrEvent, undefined);
+});
+
 test('only the current request tuple, token and boolean outcome can complete a quality request', () => {
   const requests = makeQualityRequests();
   let published;

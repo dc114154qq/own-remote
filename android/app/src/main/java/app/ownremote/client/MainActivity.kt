@@ -4081,7 +4081,8 @@ open class MainActivity : Activity() {
                 VideoSink { }
             }
             else -> {
-                showDesktopSession(peer, permissions == SessionPermissions.viewOnly || recovery?.viewOnly == true, lowLatency)
+                showDesktopSession(peer, permissions == SessionPermissions.viewOnly || recovery?.viewOnly == true,
+                    lowLatency, requireAndroidShare)
                 val cadence = DecodedFrameCadence()
                 decodedFrameCadence = cadence
                 presentedFrameRate = if (observesFirstSwap) PresentedFrameRate() else null
@@ -4160,7 +4161,12 @@ open class MainActivity : Activity() {
                     }
                 },
                 onScreenModeUpdate = { if (session === attempt) screenModeUpdated(it) },
-                onViewModeChanged = { session?.takeIf { it === attempt }?.let(::updateViewingMode) },
+                onViewModeChanged = {
+                    session?.takeIf { it === attempt }?.let {
+                        updateViewingMode(it)
+                        refreshHdrPresentation()
+                    }
+                },
                 onInkStopped = { if (session === attempt) setAnnotating(false) },
                 onHostOutputMuteChanged = { _, _, notice ->
                     if (session === attempt) {
@@ -4244,6 +4250,8 @@ open class MainActivity : Activity() {
                             else if (locked) "Windows 已锁定，等待解锁后恢复桌面"
                             else "被控电脑已解除锁屏，恢复桌面控制"
                         )
+                        hdrPlaybackStatus = if (locked) "Windows 已锁定，解锁后恢复 HDR" else null
+                        refreshHdrPresentation()
                     }
                 },
                 onAuthorizationRevoked = {
@@ -4258,6 +4266,7 @@ open class MainActivity : Activity() {
                 onHdrStatus = {
                     if (session === attempt) {
                         hdrPlaybackStatus = it
+                        refreshHdrPresentation()
                         showQuality()
                     }
                 },
@@ -4293,13 +4302,15 @@ open class MainActivity : Activity() {
             presentedFrameRate?.onFrame(SystemClock.elapsedRealtime())
             val generation = awaitingFirstSwap.getAndSet(-1)
             if (generation >= 0) main.post {
-                if (generation == viewerGeneration && inSession) connectingOverlay.visibility = View.GONE
+                if (generation == viewerGeneration && inSession && !wantsHdrOutput()) {
+                    connectingOverlay.visibility = View.GONE
+                }
             }
         }
         true
     }.getOrDefault(false)
 
-    private fun showDesktopSession(peer: String, viewOnly: Boolean, lowLatency: Boolean) {
+    private fun showDesktopSession(peer: String, viewOnly: Boolean, lowLatency: Boolean, requireAndroidShare: Boolean) {
         awaitingFirstSwap.set(-1)
         setCursorEnabled(false)
         remoteCursor.hostDisplayScale = 1f
@@ -4326,8 +4337,10 @@ open class MainActivity : Activity() {
         frameSize = 0 to 0
         stableVideoViewport.reset()
         mouseButtons.reset()
-        requestedQuality = identity.savedQuality(activeOrigin, peer)
-        confirmedQuality = VideoQuality()
+        requestedQuality = identity.savedQuality(activeOrigin, peer).let {
+            if (requireAndroidShare) it.copy(hdr = false) else it
+        }
+        confirmedQuality = VideoQuality(hdr = requestedQuality.hdr)
         qualityFeedback = null
         hdrPlaybackStatus = null
         nextQualityRequestAt = 0L
@@ -4350,6 +4363,7 @@ open class MainActivity : Activity() {
         displaySwitchCover.visibility = View.GONE
         connectingOverlay.text = "正在建立直连…"
         connectingOverlay.visibility = View.VISIBLE
+        refreshHdrPresentation()
         orientButton.text = "竖屏"
         showViewingTools(viewOnly, canControl = false)
         gameOverlay.visibility = View.GONE
@@ -4398,7 +4412,8 @@ open class MainActivity : Activity() {
                 main.post {
                     if (generation == viewerGeneration && nextRevision == displayFrameRevision) {
                         frameSize = nextWidth to nextHeight
-                        if (!observesFirstSwap && nextWidth > 0 && nextHeight > 0 && connectingOverlay.visibility != View.GONE) {
+                        if (!observesFirstSwap && nextWidth > 0 && nextHeight > 0 && connectingOverlay.visibility != View.GONE &&
+                            !wantsHdrOutput()) {
                             connectingOverlay.visibility = View.GONE
                         }
                         if (stableVideoViewport.frame(nextWidth, nextHeight, nextRevision)) updateRendererLayout()
@@ -4460,6 +4475,7 @@ open class MainActivity : Activity() {
             DisplaySwitchEvent.COMPLETE, DisplaySwitchEvent.REJECTED -> {
                 displaySwitchCover.visibility = View.GONE
                 connectingOverlay.visibility = View.GONE
+                if (wantsHdrOutput()) refreshHdrPresentation()
                 refreshCursor()
                 displayButton.isEnabled = true
                 displayButton.text = "切屏"
@@ -4529,7 +4545,8 @@ open class MainActivity : Activity() {
             }
             ScreenModePhase.COMPLETE, ScreenModePhase.REJECTED -> {
                 displaySwitchCover.visibility = View.GONE
-            connectingOverlay.visibility = View.GONE
+                connectingOverlay.visibility = View.GONE
+                if (wantsHdrOutput()) refreshHdrPresentation()
                 if (update.phase == ScreenModePhase.COMPLETE && touchEngine.mode == TouchMode.TOUCHPAD &&
                     attempt?.canInput() == true) {
                     pendingTouchpadCenter = TouchpadCenter.SYNC_HOST
@@ -4891,7 +4908,7 @@ open class MainActivity : Activity() {
             isChecked = requestedQuality.chroma444
         }
         val hdrBox = CheckBox(this).apply {
-            text = "优先 HDR 10-bit 色彩（不支持时回落 SDR）"
+            text = "HDR 10-bit（关闭后显示 SDR）"
             isChecked = requestedQuality.hdr
         }
         panel.addView(chroma444Box)
@@ -4929,6 +4946,7 @@ open class MainActivity : Activity() {
             qualityFeedback = "连接尚未就绪"
         } else {
             requestedQuality = quality
+            refreshHdrPresentation()
             qualityFeedback = "等待被控端"
             nextQualityRequestAt = SystemClock.uptimeMillis() + 500L
         }
@@ -4943,7 +4961,7 @@ open class MainActivity : Activity() {
         if (!active.supportsQualityPresets()) requestedQuality = requestedQuality.copy(preset = null)
         if (qualityFeedback == null && active.startupQualityConfirmed(requestedQuality)) {
             confirmedQuality = requestedQuality
-            qualityFeedback = "已恢复记住的画质上限"
+            qualityFeedback = "已恢复记住的画质设置"
             showQuality()
             updateQualitySettings?.invoke()
             updateVideoRefreshRate()
@@ -4958,15 +4976,35 @@ open class MainActivity : Activity() {
         if (applied) {
             confirmedQuality = requestedQuality
             activePeerId?.let { peer -> identity.saveQuality(activeOrigin, peer, confirmedQuality) }
-        } else requestedQuality = confirmedQuality
+        } else {
+            requestedQuality = confirmedQuality
+            if (requestedQuality.hdr && hdrViewerSurface?.active != true) hdrPlaybackStatus = "被控端未接受 HDR 设置"
+        }
         qualityFeedback = when {
             !applied -> "被控端未确认应用"
             !colorNote.isNullOrBlank() -> "被控端已确认 · $colorNote"
             else -> "被控端已确认"
         }
+        refreshHdrPresentation()
         showQuality()
         updateQualitySettings?.invoke()
         if (applied) updateVideoRefreshRate()
+    }
+
+    private fun wantsHdrOutput() = requestedQuality.hdr && attempt?.isAndroidScreenShare() != true
+
+    private fun refreshHdrPresentation() {
+        val hdr = wantsHdrOutput()
+        renderer.visibility = if (hdr) View.INVISIBLE else View.VISIBLE
+        if (hdr) {
+            val playing = hdrViewerSurface?.active == true
+            connectingOverlay.visibility = if (playing) View.GONE else View.VISIBLE
+            if (!playing) {
+                connectingOverlay.text = hdrPlaybackStatus?.let { "$it。关闭 HDR 可显示 SDR。" } ?: "正在等待首个 HDR 画面…"
+            }
+        } else if (connectingOverlay.visibility == View.VISIBLE) {
+            connectingOverlay.text = attempt?.waitingForVideoText() ?: "正在连接…"
+        }
     }
 
     private fun updateVideoRefreshRate() {
@@ -7008,7 +7046,8 @@ open class MainActivity : Activity() {
         }
         if (::statusView.isInitialized && statusView.text != text) statusView.text = text
         if (::sessionStatusView.isInitialized && sessionStatusView.text != text) sessionStatusView.text = text
-        if (::connectingOverlay.isInitialized && inSession && frameSize.first == 0 && connectingOverlay.visibility == View.VISIBLE) {
+        if (::connectingOverlay.isInitialized && inSession && !wantsHdrOutput() && frameSize.first == 0 &&
+            connectingOverlay.visibility == View.VISIBLE) {
             connectingOverlay.text = attempt?.waitingForVideoText() ?: text
         }
         if (::fileWorkspace.isInitialized && fileWorkspace.visibility == View.VISIBLE && fileConnectionView.text != text) {

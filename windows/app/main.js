@@ -25,7 +25,7 @@ const { HOST_APPS_LIMIT, isHostAppId, isExecutablePath, appLabel, hostApplicatio
   newHostApplication, prepareApplication } = require('./host-apps');
 const { openDisplayModeGuardian, isDisplayModeSize, screenModeCatalog } = require('./display-modes');
 const { validMiniOpacity, enterMiniWindow, restoreMiniWindow } = require('./mini-window');
-const { verifiedQuality, startupVideoQuality, confirmedStartupQuality, videoQualityChoice, updateVideoQualityChoice,
+const { verifiedQuality, startupVideoQuality, confirmedStartupQuality, verifiedHdrRequest, videoQualityChoice, updateVideoQualityChoice,
   maxCustomBitrateKbps, customBitrateCapability, verifiedQualityPreference, hdrStreamSettings } = require('./video-quality');
 const { readLocalShortcuts, validateLocalShortcuts } = require('./local-shortcuts');
 const { createClientLock } = require('./client-lock');
@@ -2249,12 +2249,17 @@ async function permitHost(from, message, payload) {
       : session.secureDesktop ? '已配对的设备正在等待 Windows 解锁。'
         : '这台电脑已开始共享屏幕。打开客户端可结束会话。' }).show();
   const { sdp } = partitionDescription(payload.sdp, false, true);
-  const initialQuality = !hasPin && !dataOnly && session.permission.includes('view')
-    ? startupVideoQuality(payload.initialQuality) : undefined;
+  const eligibleForStartupQuality = !hasPin && !dataOnly && session.permission.includes('view');
+  const initialHdr = eligibleForStartupQuality && !session.secureDesktop && payload.initialQuality?.hdr === true
+    ? verifiedHdrRequest(payload.initialHdr) : undefined;
+  const initialQuality = eligibleForStartupQuality
+    ? startupVideoQuality(payload.initialQuality, { allowHdr: Boolean(initialHdr) }) : undefined;
   session.initialQuality = initialQuality;
+  session.initialHdr = initialQuality?.hdr ? initialHdr : undefined;
   session.offerAnnounced = true;
   announce('host-offer', { id: session.id, peer: from, sdp, display: session.screen,
-    permissions: session.permission, directOnly: true, relayFallback: session.relayFallback, separateAudio, audioRequested, cursorOffer, initialQuality,
+    permissions: session.permission, directOnly: true, relayFallback: session.relayFallback, separateAudio, audioRequested, cursorOffer,
+    initialQuality, initialHdr: session.initialHdr,
     secureDesktop: session.secureDesktop, privacyActive: privacyScreen?.session === session && privacyScreen.enabled, diagnosticId: diagnosticId(session) });
   for (const candidate of session.incoming) announce('candidate', { id: session.id, candidate });
   session.incoming = [];
@@ -4172,7 +4177,7 @@ function bindIpc() {
       const captureConfirmed = payload.startupCaptureToken === undefined || Boolean(cursorOverlay &&
         session.nativeCapture?.worker.usable() && payload.startupCaptureToken === session.nativeCapture.target.token);
       const initialQualityApplied = !restart && reconnectable && captureConfirmed
-        ? confirmedStartupQuality(session.initialQuality, payload.initialQualityApplied) : undefined;
+        ? confirmedStartupQuality(session.initialQuality, payload.initialQualityApplied, { allowHdr: true }) : undefined;
       const sent = forward(session, kind, { sdp, permissions: session.permission, proof,
         directOnly: !turn,
         turn: turn || undefined,
@@ -4195,6 +4200,7 @@ function bindIpc() {
           session.reconnectable = reconnectable;
           session.separateAudioApplied = separateAudio;
           session.cursorOverlay = cursorOverlay;
+          session.initialHdrApproved = initialQualityApplied?.hdr === true;
         }
       }
       return sent && { cursorOverlay, initialQualityApplied: Boolean(initialQualityApplied) };
@@ -4297,7 +4303,10 @@ function bindIpc() {
   handle('remote:hdr-media-start', ({ id, request, relay, quality, maxHeight = 1080 } = {}) => {
     const session = active;
     quality = verifiedQuality(quality);
-    if (!canShareScreen(session) || session.id !== id || !session.established || session.secureDesktop ||
+    const startup = session?.initialHdrApproved && session.initialHdr && session.initialHdr.request === request &&
+      session.initialHdr.maxHeight === maxHeight && relay === false &&
+      confirmedStartupQuality(session.initialQuality, quality, { allowHdr: true });
+    if (!canShareScreen(session) || session.id !== id || (!session.established && !startup) || session.secureDesktop ||
         session.restartPending || session.hdrMedia || clientLocked() || process.env.UU_QA_DIR ||
         typeof request !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(request) ||
         typeof relay !== 'boolean' || relay !== (session.usingRelay === true) ||
@@ -4342,7 +4351,7 @@ function bindIpc() {
   handle('remote:hdr-media-answer', ({ id, request, sdp } = {}) => {
     const session = active;
     const media = session?.hdrMedia;
-    return Boolean(canShareScreen(session) && session.id === id && media && media.request === request &&
+    return Boolean(canShareScreen(session) && session.id === id && session.established && media && media.request === request &&
       media.display === session.screen && !session.secureDesktop && !session.restartPending &&
       media.worker?.answer(sdp));
   });

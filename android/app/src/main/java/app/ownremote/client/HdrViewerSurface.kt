@@ -22,6 +22,14 @@ internal class HdrViewerSurface(
     private var lost: (() -> Unit)? = null
     var active = false
         private set
+    var waitingForFirstFrame = false
+        private set
+
+    fun waitForFirstFrame() {
+        waitingForFirstFrame = true
+        syncViewport()
+        view.visibility = View.VISIBLE
+    }
 
     fun prepare(onReady: (Surface) -> Unit, onLost: () -> Unit) {
         ready = onReady
@@ -34,16 +42,16 @@ internal class HdrViewerSurface(
     fun present() {
         if (active || lost == null) return
         active = true
-        sdr.visibility = View.INVISIBLE
+        waitingForFirstFrame = false
         changed(true)
     }
 
     fun clear() {
         ready = null
         lost = null
+        waitingForFirstFrame = false
         if (active) {
             active = false
-            sdr.visibility = View.VISIBLE
             changed(false)
         }
         view.visibility = View.INVISIBLE

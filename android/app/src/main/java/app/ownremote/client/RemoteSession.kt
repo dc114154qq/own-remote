@@ -138,10 +138,13 @@ internal class RemoteSession(
 
     val id = randomId(16)
     private val main = Handler(Looper.getMainLooper())
-    private var preferHdr = false
+    private var hdrQuality: VideoQuality? = null
     private var hdrRequest: String? = null
     private var hdrViewer: HdrViewerConnection? = null
-    private val hdrDeadline = Runnable { closeHdrViewer("HDR 协商超时，当前为 SDR") }
+    private var offeredStartupHdr: String? = null
+    private var pendingStartupHdrOffer: JSONObject? = null
+    private val hdrDeadline = Runnable { closeHdrViewer("HDR 连接超时") }
+    private val hdrStartupDeadline = Runnable { closeHdrViewer("未收到首个 HDR 画面") }
     private val restartHdrViewer = Runnable { requestHdrViewer() }
     private val moveIntervalMillis = pointerMoveInterval(pointerRefreshHz)
     private val requested = when {
@@ -546,7 +549,7 @@ internal class RemoteSession(
                             "quality-result" -> receiveQualityResult(message)
                             "hdr-media-offer" -> receiveHdrOffer(message)
                             "hdr-media-ended" -> if (hdrRequest != null && message.opt("request") == hdrRequest) {
-                                closeHdrViewer("HDR 不可用，当前为 SDR", notify = false)
+                                closeHdrViewer("当前显示器或连接无法提供 HDR", notify = false)
                             }
                             "latency-pong" -> receiveTimingPong(message)
                             "motion-ready" -> {
@@ -772,7 +775,8 @@ internal class RemoteSession(
     private fun routeAllowed() = directPathVerified
 
     fun waitingForVideoText(): String? = if (!routeAllowed()) null else
-        if (usingRelay) "服务器中继已建立，正在等待画面…" else "UDP 直连已建立，正在等待画面…"
+        if (hdrSurface?.waitingForFirstFrame == true) "正在等待首个 HDR 画面…"
+        else if (usingRelay) "服务器中继已建立，正在等待画面…" else "UDP 直连已建立，正在等待画面…"
 
     private fun canShareViewingInk(): Boolean = channelReady() && sessionEstablished && !offerInFlight &&
         !pictureInPicture && pendingDisplaySwitch == null && lastInputDisplay.isNotEmpty() && isViewingOnly() &&
@@ -871,6 +875,10 @@ internal class RemoteSession(
             if (!dataOnly) onReadyForQuality()
             if (tcpOnly) tcpMapping?.refresh()
         }
+        if (hdrRouteReady()) pendingStartupHdrOffer?.let {
+            pendingStartupHdrOffer = null
+            receiveHdrOffer(it)
+        }
         if (tcpOnly) tcpMapping?.refresh()
         files?.refreshBrowse()
         if (!notifyHostViewMode()) return
@@ -919,7 +927,7 @@ internal class RemoteSession(
     fun maxCustomBitrateKbps(): Int? = boundAnswer?.maxCustomBitrateKbps
     fun supportsQualityPresets(): Boolean = boundAnswer?.qualityPresets == true
     fun startupQualityConfirmed(quality: VideoQuality): Boolean = restartCount == 0 &&
-        !quality.chroma444 && !quality.hdr && quality.matchesStartupLimits(appliedStartupQuality)
+        !quality.chroma444 && quality.matchesStartupLimits(appliedStartupQuality, allowHdr = quality.hdr)
 
     private fun receiveQualityResult(message: JSONObject) {
         val quality = pendingQuality ?: return
@@ -941,12 +949,17 @@ internal class RemoteSession(
             } else null
         pendingQuality = null
         main.removeCallbacks(qualityTimeout)
+        val wasHdr = hdrQuality != null
         if (result) {
-            preferHdr = quality.hdr
-            closeHdrViewer()
+            val nextHdr = quality.takeIf { it.hdr }
+            if (nextHdr != hdrQuality) closeHdrViewer()
+            hdrQuality = nextHdr
         }
         onQualityResult(result, if (result && quality.hdr && hdrSurface != null && hdrDecoderName() != null) null else note)
-        if (result && preferHdr) scheduleHdrViewer()
+        if (result && hdrQuality != null) {
+            if (wasHdr) scheduleHdrViewer()
+            else requestHdrViewer()
+        }
     }
 
     private fun hdrRouteReady(): Boolean =
@@ -961,23 +974,23 @@ internal class RemoteSession(
     }
 
     private fun scheduleHdrViewer() {
-        if (!preferHdr || hdrSurface == null || hdrRequest != null) return
+        if (hdrQuality == null || hdrRequest != null) return
         main.removeCallbacks(restartHdrViewer)
         main.postDelayed(restartHdrViewer, 300)
     }
 
     private fun requestHdrViewer() {
-        if (!preferHdr || hdrSurface == null || hdrRequest != null || !hdrRouteReady()) return
-        val decoder = hdrDecoderName()
+        if (hdrQuality == null || hdrRequest != null || !hdrRouteReady()) return
+        val decoder = hdrSurface?.let { hdrDecoderName() }
         if (decoder == null) {
-            onHdrStatus("手机当前不支持 HDR10 显示或 Main 10 硬解，当前为 SDR")
+            onHdrStatus("手机当前不支持 HDR10 显示或 Main 10 硬解")
             return
         }
         val request = randomId(16)
         if (sendHdr(JSONObject().put("type", "hdr-media-start").put("request", request)
                 .put("maxHeight", main10HdrMaxHeight(decoder)))) {
             hdrRequest = request
-            onHdrStatus("正在协商 HDR，当前为 SDR")
+            onHdrStatus(null)
             main.postDelayed(hdrDeadline, 7_000)
         }
     }
@@ -985,11 +998,15 @@ internal class RemoteSession(
     private fun receiveHdrOffer(message: JSONObject) {
         val request = hdrRequest ?: return
         val target = hdrSurface ?: return
-        if (hdrViewer != null || !preferHdr || !hdrRouteReady() || message.opt("request") != request ||
+        if (hdrViewer != null || hdrQuality == null || message.opt("request") != request ||
             message.opt("relay") != usingRelay) return
-        val decoder = hdrDecoderName() ?: return closeHdrViewer("手机当前无法使用 HDR10，当前为 SDR")
         val sdp = (message.opt("sdp") as? String)?.takeIf { it.length in 1..96_000 } ?: return
-        val relay = if (usingRelay) relayIceServer ?: return closeHdrViewer("HDR 中继暂不可用，当前为 SDR") else null
+        if (!hdrRouteReady()) {
+            if (target.waitingForFirstFrame && pendingStartupHdrOffer == null) pendingStartupHdrOffer = message
+            return
+        }
+        val decoder = hdrDecoderName() ?: return closeHdrViewer("手机当前无法使用 HDR10")
+        val relay = if (usingRelay) relayIceServer ?: return closeHdrViewer("HDR 中继暂不可用") else null
         main.removeCallbacks(hdrDeadline)
         main.postDelayed(hdrDeadline, 15_000)
         target.prepare(onReady = { surface ->
@@ -1002,6 +1019,7 @@ internal class RemoteSession(
                     onPresentation = { width, height ->
                         if (hdrRequest == request && hdrRouteReady() && !target.active) {
                             main.removeCallbacks(hdrDeadline)
+                            main.removeCallbacks(hdrStartupDeadline)
                             hdrViewer?.rendered()
                             target.present()
                             onHdrStatus("HDR 10-bit · HEVC Main 10 · ${width}×${height}")
@@ -1009,22 +1027,24 @@ internal class RemoteSession(
                         }
                     },
                     onFailure = {
-                        if (hdrRequest == request) closeHdrViewer("HDR 播放失败，当前为 SDR")
+                        if (hdrRequest == request) closeHdrViewer("HDR 播放失败")
                     }) }.getOrElse {
-                    closeHdrViewer("HDR 解码器启动失败，当前为 SDR")
+                    closeHdrViewer("HDR 解码器启动失败")
                     return@prepare
                 }
                 hdrViewer = viewer
                 viewer.start(sdp)
             }
         }, onLost = {
-            if (hdrRequest == request) closeHdrViewer("HDR 显示已中断，当前为 SDR")
+            if (hdrRequest == request) closeHdrViewer("HDR 显示已中断")
         })
     }
 
     private fun closeHdrViewer(note: String? = null, notify: Boolean = true) {
         main.removeCallbacks(hdrDeadline)
+        main.removeCallbacks(hdrStartupDeadline)
         main.removeCallbacks(restartHdrViewer)
+        pendingStartupHdrOffer = null
         val request = hdrRequest
         hdrRequest = null
         hdrViewer?.close()
@@ -1997,7 +2017,14 @@ internal class RemoteSession(
                             body.put("proof", pairProof(pairingSecret, identity.id, peer, id))
                         } else if (!dataOnly && !requireAndroidShare && peerWasPinned && "view" in requested) {
                             val quality = identity.savedQuality(origin, peer)
-                            quality.startupRequest()?.let {
+                            val decoder = if (quality.hdr && !quality.chroma444 && hdrSurface != null) hdrDecoderName() else null
+                            if (decoder != null) {
+                                val request = randomId(16)
+                                offeredStartupHdr = request
+                                body.put("initialHdr", JSONObject().put("request", request)
+                                    .put("maxHeight", main10HdrMaxHeight(decoder)))
+                            }
+                            quality.startupRequest(allowHdr = decoder != null)?.let {
                                 offeredStartupQuality = quality
                                 body.put("initialQuality", it)
                             }
@@ -2092,11 +2119,20 @@ internal class RemoteSession(
                     boundAnswer = binding
                     relayFallback = allowRelayFallback && !dataOnly && !androidShare && body.opt("relayFallback") == true
                     val startupApplied = body.optJSONObject("initialQualityApplied")
+                    val hdrAccepted = offeredStartupHdr != null && startupApplied?.opt("hdr") == true
                     appliedStartupQuality = startupApplied.takeIf {
                         remembered == true && proof == null && !androidShare && "view" in granted &&
-                            offeredStartupQuality?.matchesStartupLimits(it) == true
+                            offeredStartupQuality?.matchesStartupLimits(it, allowHdr = hdrAccepted) == true
+                    }
+                    if (hdrAccepted && appliedStartupQuality != null) {
+                        hdrQuality = offeredStartupQuality
+                        hdrRequest = offeredStartupHdr
+                        hdrSurface?.waitForFirstFrame()
+                        onHdrStatus(null)
+                        main.postDelayed(hdrStartupDeadline, 10_000)
                     }
                     offeredStartupQuality = null
+                    offeredStartupHdr = null
                     rememberedGrant = remembered == true
                     windowsBoot = boot
                     supportsSessionReconnect = body.opt("sessionReconnect") == true

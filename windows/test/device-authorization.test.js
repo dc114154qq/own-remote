@@ -139,10 +139,10 @@ function fixture(nativeWorker) {
     const text = Buffer.from(['uu-signal-v1', viewer.id, host.id, kind, id, body].join('\n'));
     return data.receive(viewer.id, { kind, session: id, body, signature: sign(null, text, viewer.key).toString('base64url') });
   }
-  async function offer({ permissions = ['view', 'input'], secret, fileOnly = false, initialQuality, cursorOverlay, preferredDisplay } = {}) {
+  async function offer({ permissions = ['view', 'input'], secret, fileOnly = false, initialQuality, initialHdr, cursorOverlay, preferredDisplay } = {}) {
     const id = randomBytes(16).toString('base64url');
     const text = fileOnly ? `v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 ${fingerprint}\r\n` : sdp;
-    await peerSignal('offer', id, { issuedAt: Date.now(), directOnly: true, sdp: text, permissions, initialQuality, cursorOverlay,
+    await peerSignal('offer', id, { issuedAt: Date.now(), directOnly: true, sdp: text, permissions, initialQuality, initialHdr, cursorOverlay,
       preferredDisplay, proof: secret && data.proof(secret, id) });
     return id;
   }
@@ -419,6 +419,35 @@ test('the signed startup receipt requires the same offer and a usable capture', 
   f.attachCapture('capture-b', { capturing: () => true, usable: () => true, stop() {} });
   assert.equal(signal(accepted, { initialQualityApplied: quality, cursorOverlay: true, startupCaptureToken: 'capture-b' }).initialQualityApplied, true);
   assert.deepEqual(answer().initialQualityApplied, quality);
+  f.close();
+});
+
+test('only a remembered desktop can confirm HDR in the initial signed answer', async () => {
+  const f = fixture();
+  const hdr = { width: 0, height: 0, fps: 0, bitrateKbps: 0, hdr: true };
+  const request = { request: 'abcdefghijklmnopqrstuv', maxHeight: 1440 };
+  const hostOffer = () => f.events.findLast(({ type }) => type === 'host-offer');
+  const answer = (id, quality) => f.ipc('remote:signal', {
+    id, kind: 'answer', payload: { sdp, initialQualityApplied: quality }
+  });
+  const first = randomBytes(16);
+  f.setCode(first);
+  f.confirmations.push({ response: 2, checkboxChecked: true });
+  const paired = await f.offer({ permissions: ['view'], secret: first, initialQuality: hdr, initialHdr: request });
+  assert.equal(hostOffer().initialHdr, undefined);
+  assert.equal(answer(paired, hdr).initialQualityApplied, false);
+  f.close();
+
+  const rejected = await f.offer({ permissions: ['view'], initialQuality: hdr, initialHdr: { ...request, maxHeight: 4320 } });
+  assert.equal(hostOffer().initialHdr, undefined);
+  assert.equal(answer(rejected, hdr).initialQualityApplied, false);
+  f.close();
+
+  const accepted = await f.offer({ permissions: ['view'], initialQuality: hdr, initialHdr: request });
+  assert.deepEqual(hostOffer().initialQuality, hdr);
+  assert.deepEqual({ ...hostOffer().initialHdr }, request);
+  assert.equal(answer(accepted, hdr).initialQualityApplied, true);
+  assert.equal(f.state().active.initialHdrApproved, true);
   f.close();
 });
 

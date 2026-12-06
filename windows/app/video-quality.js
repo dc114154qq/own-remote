@@ -152,17 +152,26 @@ function automaticResolutionAfterSlowFrames(previous, sample, now) {
   return { streamId, shortSide, samples, at: now, ceiling };
 }
 
-function startupVideoQuality(value) {
+function startupVideoQuality(value, { allowHdr = false } = {}) {
   const quality = verifiedQuality(value);
   if (!quality) return undefined;
   const { width, height, fps, bitrateKbps, preset } = quality;
-  if (height || fps || bitrateKbps || preset) return { width, height, fps, bitrateKbps, ...(preset ? { preset } : {}) };
+  const hdr = allowHdr && quality.hdr;
+  if (height || fps || bitrateKbps || preset || hdr) {
+    return { width, height, fps, bitrateKbps, ...(preset ? { preset } : {}), ...(hdr ? { hdr: true } : {}) };
+  }
 }
 
-function confirmedStartupQuality(request, response) {
-  const expected = startupVideoQuality(request);
+function confirmedStartupQuality(request, response, options) {
+  const expected = startupVideoQuality(request, options);
   const applied = verifiedQuality(response);
   if (expected && applied && qualityKey(expected) === qualityKey(applied)) return expected;
+}
+
+function verifiedHdrRequest(value) {
+  const { request, maxHeight = 1080 } = value || {};
+  if (typeof request === 'string' && /^[A-Za-z0-9_-]{22}$/.test(request) &&
+      [720, 1080, 1440, 2160].includes(maxHeight)) return { request, maxHeight };
 }
 
 function videoQualityChoice(preferences, origin, peer) {
@@ -282,6 +291,6 @@ if (typeof module !== 'undefined') module.exports = {
   verifiedQuality, usesAutoQuality, presetBitrateLimit, hdrStreamSettings, automaticResolutionAfterSlowFrames,
   initialCustomBitrateKbps, customBitrateCapability, customBitrateProgress, customBitrateAt,
   verifiedQualityPreference, controllerQualityForHost,
-  startupVideoQuality, confirmedStartupQuality,
+  startupVideoQuality, confirmedStartupQuality, verifiedHdrRequest, qualityKey,
   videoQualityChoice, updateVideoQualityChoice, inspectColorNegotiation, formatColorFeedback, makeQualityRequests
 };

@@ -63,6 +63,17 @@ class VideoQualityTest {
     }
 
     @Test
+    fun hdrOnlyStartupNeedsAnExplicitMatchingHdrReceipt() {
+        val quality = VideoQuality(hdr = true)
+        val hdr = quality.startupRequest(allowHdr = true)!!
+        assertTrue(hdr.getBoolean("hdr"))
+        assertTrue(quality.matchesStartupLimits(hdr, allowHdr = true))
+        assertFalse(quality.matchesStartupLimits(hdr))
+        assertFalse(quality.matchesStartupLimits(quality.encodingLimits(), allowHdr = true))
+        assertFalse(quality.matchesStartupLimits(hdr.put("hdr", "true"), allowHdr = true))
+    }
+
+    @Test
     fun customBitrateUsesTheExtractedScaleAndStopsAtTheHostLimit() {
         val stops = mapOf(0 to 1, 19 to 20, 35 to 100, 45 to 200, 49 to 400, 50 to 500)
         stops.forEach { (progress, mbps) ->

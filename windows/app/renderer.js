@@ -2412,27 +2412,44 @@ function usesAutoSdrQuality(quality) {
 function stopHostHdrMedia(call, notify = true) {
   const request = call.hdrMediaRequest;
   if (!request) return;
+  const early = call.hdrMediaStarting && !call.hostEstablishedConfirmed;
+  call.hdrMediaStarting = false;
+  call.pendingHdrEvent = undefined;
   call.hdrMediaRequest = undefined;
   const wasPresented = call.hdrMediaPresented === true;
   call.hdrMediaPresented = false;
   void api.stopHdrMedia({ id: call.id, request }).catch(() => {});
-  if (notify) sendData(call, { type: 'hdr-media-ended', request });
+  if (notify) {
+    const event = { type: 'hdr-media-ended', request };
+    if (early) call.pendingHdrEvent = event;
+    else sendData(call, event);
+  }
   if (wasPresented && current === call) void setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
 }
 
-async function beginHostHdrMedia(call, event) {
+async function beginHostHdrMedia(call, event, startup = false) {
   const { request, maxHeight = 1080 } = event;
-  if (!call.establishedReported || !call.permissions.includes('view') || !call.lastQuality?.hdr ||
+  if (current !== call || (!startup && (!routeAllowed(call) || !call.establishedReported)) ||
+      (startup && (call.restartCount !== 0 || call.usingRelay)) ||
+      !call.permissions.includes('view') || !call.lastQuality?.hdr ||
       call.restartInProgress || call.hostSecureDesktop || call.hdrMediaRequest ||
       performance.now() < (call.nextHdrMediaRequest || 0) ||
       typeof request !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(request) ||
       ![720, 1080, 1440, 2160].includes(maxHeight)) return;
   call.nextHdrMediaRequest = performance.now() + 750;
+  call.hdrMediaStarting = startup;
+  call.pendingHdrEvent = undefined;
   call.hdrMediaRequest = request;
   const started = await api.startHdrMedia({ id: call.id, request, relay: call.usingRelay === true,
     quality: call.lastQuality, maxHeight })
     .catch(() => false);
   if (!started && call.hdrMediaRequest === request) stopHostHdrMedia(call);
+}
+
+function sendHostHdrEvent(call, event) {
+  if (call.hdrMediaStarting && !call.hostEstablishedConfirmed) {
+    call.pendingHdrEvent = event;
+  } else if (!sendData(call, event)) stopHostHdrMedia(call);
 }
 
 async function applyAutomaticFrameBudget(call, track, outbound, packet, now) {
@@ -2509,8 +2526,9 @@ async function applyHostQuality(call, event) {
   try {
     ok = await setHostEncoding(call, quality);
     if (ok) {
+      const previous = call.lastQuality;
       call.lastQuality = quality;
-      stopHostHdrMedia(call);
+      if (!previous || qualityKey(previous) !== qualityKey(quality)) stopHostHdrMedia(call);
       if (quality.chroma444 || quality.hdr) {
         const codecInfo = await activeOutboundVideoCodec(call);
         const dc = call.nativeCapture?.displayColor;
@@ -4265,7 +4283,8 @@ async function publish(call, kind, sdp, restart = false) {
   if (!isActiveCall(call)) return false;
   const cursorOverlay = kind === 'offer' ? Boolean(call.mainVideoTransceiver) :
     Boolean(call.hostCursorChannel);
-  const initialQualityApplied = kind === 'answer' && !restart ? startupVideoQuality(call.lastQuality) : undefined;
+  const initialQualityApplied = kind === 'answer' && !restart
+    ? startupVideoQuality(call.lastQuality, { allowHdr: true }) : undefined;
   const sent = await api.signal(call.id, kind, { sdp, restart, cursorOverlay,
     initialQualityApplied,
     startupCaptureToken: initialQualityApplied && call.nativeCapture?.track === call.videoSender?.track
@@ -4378,7 +4397,14 @@ function reportEstablished(call) {
       (call.fileOnly && !isFileOnly(call.permissions)) || (call.tcpOnly && !isTcpOnly(call.permissions))) return;
   clearTimeout(call.fileChannelTimeout);
   call.establishedReported = true;
-  api.established(call.id).catch(() => {});
+  api.established(call.id).then((confirmed) => {
+    if (confirmed && call.role === 'host' && current === call) {
+      call.hostEstablishedConfirmed = true;
+      const pending = call.pendingHdrEvent;
+      call.pendingHdrEvent = undefined;
+      if (pending && call.restartCount === 0) sendHostHdrEvent(call, pending);
+    }
+  }).catch(() => {});
   if (call.tcpOnly) syncTcpMapSession(call);
 }
 
@@ -4780,7 +4806,7 @@ async function showLockedMedia(call) {
 }
 
 async function startHost({ id, peer, sdp, display, permissions, directOnly, separateAudio, audioRequested, cursorOffer,
-  initialQuality, diagnosticId, relayFallback, secureDesktop, privacyActive }) {
+  initialQuality, initialHdr, diagnosticId, relayFallback, secureDesktop, privacyActive }) {
   clearDeviceShortcut();
   const call = createCall(id, 'host', peer, permissions, directOnly, diagnosticId);
   call.relayFallback = relayFallback === true;
@@ -4838,7 +4864,7 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     call.previewTransceiver = call.previewSlots[0]?.transceiver;
     call.canSendCandidates = false;
     const answer = await call.rtc.createAnswer();
-    const startupQuality = startupVideoQuality(initialQuality);
+    const startupQuality = startupVideoQuality(initialQuality, { allowHdr: Boolean(initialHdr) });
     // Some WebRTC senders expose their encoding parameters only after the local answer is set.
     if (startupQuality) await setHostEncoding(call, startupQuality).catch(() => {});
     if (current !== call) return;
@@ -4846,6 +4872,9 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     await configureStartupQuality(call, startupQuality);
     const sent = await publish(call, 'answer', call.rtc.localDescription.sdp);
     if (current !== call) return;
+    if (sent.initialQualityApplied && startupQuality?.hdr) {
+      void beginHostHdrMedia(call, initialHdr, true);
+    }
     call.cursorNegotiated = sent.cursorOverlay === true;
     if (call.cursorNegotiated) call.startupNativeTrack = call.videoSender?.track;
     call.descriptionApplied = true;
@@ -4939,7 +4968,7 @@ const events = {
   'hdr-media-offer': ({ id, request, sdp }) => {
     const call = calls.get(id);
     if (!call || call.hdrMediaRequest !== request) return;
-    if (!sendData(call, { type: 'hdr-media-offer', request, sdp, relay: call.usingRelay === true })) stopHostHdrMedia(call);
+    sendHostHdrEvent(call, { type: 'hdr-media-offer', request, sdp, relay: call.usingRelay === true });
   },
   'hdr-media-ended': ({ id, request }) => {
     const call = calls.get(id);

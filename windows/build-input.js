@@ -12,7 +12,7 @@ fs.mkdirSync(buildDir, { recursive: true });
 const output = path.join(buildDir, 'RemoteInput.exe');
 const result = spawnSync(compiler, [
   '/nologo', '/optimize+', '/platform:x64', '/target:exe',
-  '/r:Microsoft.CSharp.dll',
+  '/r:Microsoft.CSharp.dll', '/r:System.Drawing.dll',
   '/define:REMOTE_APP_LAUNCH,REMOTE_DISPLAY_MODES,REMOTE_OUTPUT_MUTE,REMOTE_VIRTUAL_DISPLAY,REMOTE_GAMEPAD,REMOTE_DISK_MOUNT,REMOTE_ADMIN_MOUSE',
   '/out:' + output,
   path.join(__dirname, 'app', 'RemoteInput.cs'),

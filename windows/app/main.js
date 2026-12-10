@@ -110,7 +110,7 @@ let startupAdminMouse;
 let startupAdminMouseConsent;
 let startupAdminMouseAttempted = false;
 let protectedDialogActive = false;
-let hostAppDialogActive = false;
+let localFilePickerActive = false;
 let displayModeConsentActive = false;
 let displayModeOwner;
 let displayModeLockPending = false;
@@ -336,6 +336,17 @@ async function showProtectedDialog(select, signal = new AbortController().signal
     return await select();
   } finally {
     protectedDialogActive = false;
+  }
+}
+
+async function showLocalFilePicker(select) {
+  if (localFilePickerActive) return null;
+  const signal = AbortSignal.timeout(180_000);
+  localFilePickerActive = true;
+  try {
+    return await showProtectedDialog(() => select(signal), signal);
+  } finally {
+    localFilePickerActive = false;
   }
 }
 
@@ -968,6 +979,65 @@ function privacySettings(value) {
   return { autoMute: value?.autoMute === true, autoStart: value?.autoStart === true };
 }
 
+function privacyWallpaperPath() {
+  return path.join(app.getPath('userData'), 'privacy-wallpaper.png');
+}
+
+function readWallpaperImage(filename) {
+  const file = fs.openSync(filename, 'r');
+  try {
+    const stats = fs.fstatSync(file);
+    if (!stats.isFile() || stats.size < 8 || stats.size > 24 * 1024 ** 2) return null;
+    const bytes = Buffer.alloc(stats.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const received = fs.readSync(file, bytes, offset, bytes.length - offset, null);
+      if (!received) return null;
+      offset += received;
+    }
+    if (!bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) &&
+        !bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) return null;
+    const image = nativeImage.createFromBuffer(bytes);
+    if (image.isEmpty()) return null;
+    const { width, height } = image.getSize();
+    if (width < 1 || height < 1 || width > 8192 || height > 8192 || width * height > 24_000_000) return null;
+    if (Math.max(width, height) <= 4096) return image;
+    return image.resize(width >= height ? { width: 4096 } : { height: 4096 });
+  } finally {
+    fs.closeSync(file);
+  }
+}
+
+async function choosePrivacyWallpaper() {
+  if (active) throw Error('请先结束当前远程连接，再选择壁纸。');
+  const revision = clientLockRevision;
+  return showLocalFilePicker(async (signal) => {
+    const selected = await dialog.showOpenDialog(win, {
+      title: '选择防窥屏壁纸', properties: ['openFile', 'dontAddToRecent'],
+      filters: [{ name: 'PNG 或 JPEG 图片', extensions: ['png', 'jpg', 'jpeg'] }]
+    });
+    if (selected.canceled || selected.filePaths.length !== 1 || signal.aborted) return null;
+    requireUnlockedSettings(revision);
+    let image;
+    try { image = readWallpaperImage(selected.filePaths[0]); }
+    catch { throw Error('无法读取所选壁纸。'); }
+    if (!image || image.isEmpty()) throw Error('请选择 24 MB 以内、最多 2400 万像素的有效 PNG 或 JPEG 图片。');
+
+    const file = privacyWallpaperPath();
+    const staged = file + '.new';
+    try {
+      const png = image.toPNG();
+      if (!png.length) throw Error('无法转换所选图片。');
+      fs.writeFileSync(staged, png);
+      fs.renameSync(staged, file);
+    } catch {
+      fs.rmSync(staged, { force: true });
+      throw Error('无法保存防窥屏壁纸。');
+    }
+    return true;
+  });
+}
+
 function registerPrivacyShortcut(owner) {
   if (process.env.UU_QA_DIR) return true;
   owner.shortcut = globalShortcut.register('CommandOrControl+Alt+Shift+P', () => {
@@ -977,7 +1047,9 @@ function registerPrivacyShortcut(owner) {
 }
 
 function openPrivacyCurtain() {
-  const child = spawn(inputHelperPath(), ['--privacy-curtain'], {
+  const wallpaper = privacyWallpaperPath();
+  const args = fs.existsSync(wallpaper) ? ['--privacy-curtain', wallpaper] : ['--privacy-curtain'];
+  const child = spawn(inputHelperPath(), args, {
     windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']
   });
   let stopped = false;
@@ -1351,7 +1423,7 @@ async function openClientLockPrompt(mode) {
     if (!process.env.UU_QA_DIR && clientLockPrompt.ready) clientLockPrompt.window?.focus();
     return state;
   }
-  if (!win || win.isDestroyed() || stopping || quitting || hostingPaused || protectedDialogActive || hostAppDialogActive || displayModeConsentActive ||
+  if (!win || win.isDestroyed() || stopping || quitting || hostingPaused || protectedDialogActive || localFilePickerActive || displayModeConsentActive ||
       displayModeOwner?.changing || displayModeLockPending || active?.powerInFlight || (active?.role === 'host' && !active.authorized)) {
     throw Error('请完成当前操作后再打开安全锁。');
   }
@@ -2041,7 +2113,7 @@ async function dispatchCli({ command, deviceId }) {
   }
   if (clientLocked() || clientLockPrompt) return cliResult(9, '请先在客户端解锁，再从命令行发起连接。');
   if (!cliRendererReady || !win || win.isDestroyed() || active || controllerRecovery || hostingPaused ||
-      hostAppDialogActive || protectedDialogActive || displayModeConsentActive || displayModeOwner?.releasing || displayModeLockPending) {
+      localFilePickerActive || protectedDialogActive || displayModeConsentActive || displayModeOwner?.releasing || displayModeLockPending) {
     return cliResult(7, '客户端暂时无法发起连接，请结束当前操作后重试。');
   }
   const session = openController(deviceId, '', permissions);
@@ -2115,7 +2187,7 @@ async function permitHost(from, message, payload) {
   }
   if (!acceptsSeparateAudio(payload.sdp, dataOnly, payload.separateAudio) ||
       !allowHosting || (hostingPaused && !allowLockedHost) || (fileOnly ? activeFileSession : active) ||
-      clientLockPrompt || hostAppDialogActive || displayModeConsentActive ||
+      clientLockPrompt || localFilePickerActive || displayModeConsentActive ||
       displayModeOwner?.releasing || displayModeLockPending ||
       (!dataOnly && !selectedDisplay) || payload.restart === true ||
       (recovering && !validRecovery) || (!hasPin && (!hasGrant || payload.proof !== undefined))) {
@@ -2902,16 +2974,9 @@ function saveHostApps(entries) {
 
 async function addHostApp() {
   if (active) throw Error('请先结束当前远程连接，再添加可启动应用。');
-  if (hostAppDialogActive) return null;
-  const signal = AbortSignal.timeout(180_000);
   const owner = win;
   const revision = clientLockRevision;
-  hostAppDialogActive = true;
-  try {
-    return await showProtectedDialog(() => chooseHostApp(owner, signal, revision), signal);
-  } finally {
-    hostAppDialogActive = false;
-  }
+  return showLocalFilePicker((signal) => chooseHostApp(owner, signal, revision));
 }
 
 async function chooseHostApp(owner, signal, revision) {
@@ -3512,6 +3577,7 @@ function bindIpc() {
       diskMountAllowed: profile.diskMountAllowed === true,
       wolRelayAllowed: profile.wolRelayAllowed === true,
       privacySettings: privacySettings(profile.privacySettings),
+      privacyWallpaperSet: fs.existsSync(privacyWallpaperPath()),
       launchAtLogin,
       localShortcuts: readLocalShortcuts(profile.localShortcuts),
       clientLock: clientLock.status(),
@@ -3750,6 +3816,12 @@ function bindIpc() {
     persistProfile(next);
     profile = next;
     return settings;
+  });
+  handleSetting('remote:privacy-wallpaper', (action) => {
+    if (action === 'choose') return choosePrivacyWallpaper();
+    if (action !== 'clear') throw Error('不支持的壁纸操作。');
+    fs.rmSync(privacyWallpaperPath(), { force: true });
+    return false;
   });
   handleSetting('remote:wol-relay-allowed', (enabled) => {
     if (typeof enabled !== 'boolean') throw Error('WoL 代理选项无效。');

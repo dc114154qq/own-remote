@@ -189,6 +189,7 @@ contextBridge.exposeInMainWorld('remote', Object.freeze({
   toggleAllWindows: () => ipcRenderer.invoke('remote:toggle-all-windows'),
   privacy: (id, enabled, remotely) => ipcRenderer.invoke('remote:privacy', { id, enabled, remotely }),
   privacySettings: (value) => ipcRenderer.invoke('remote:privacy-settings', value),
+  privacyWallpaper: (action) => ipcRenderer.invoke('remote:privacy-wallpaper', action),
   setWolRelayAllowed: (allowed) => ipcRenderer.invoke('remote:wol-relay-allowed', allowed),
   wakeRelay: (relayPeer, mac) => ipcRenderer.invoke('remote:wake-relay', { relayPeer, mac }),
   wolDiagnostics: () => ipcRenderer.invoke('remote:wol-diagnostics'),

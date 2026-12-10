@@ -382,7 +382,7 @@
 
             <div class="uu-setting-row uu-setting-action-row">
               <span class="uu-setting-icon" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none"><path d="M3 10s2.8-4.8 7-4.8 7 4.8 7 4.8-2.8 4.8-7 4.8-7-4.8-7-4.8Z" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10" r="2" stroke="currentColor" stroke-width="1.5"/></svg></span>
-              <span class="uu-setting-copy"><strong>防窥屏设置</strong><small>关闭本机显示输出时可自动静音</small></span>
+              <span class="uu-setting-copy"><strong>防窥屏设置</strong><small>设置本机遮罩、自动开启和静音</small></span>
               <button id="privacy-settings-btn" type="button">防窥屏设置</button>
             </div>
 
@@ -878,6 +878,11 @@
         <h2 id="privacy-settings-title">防窥屏设置</h2>
         <label class="restore-host"><input id="privacy-auto-start" type="checkbox">已信任的设备连接时自动开启普通防窥</label>
         <label class="restore-host"><input id="privacy-auto-mute" type="checkbox">开启防窥屏时自动静音被控电脑</label>
+        <small id="privacy-wallpaper-status" role="status"></small>
+        <div class="controls">
+          <button id="privacy-wallpaper-choose" type="button">选择壁纸</button>
+          <button id="privacy-wallpaper-clear" type="button">恢复纯黑</button>
+        </div>
         <div class="controls dialog-actions">
           <button type="submit">保存设置</button>
           <button id="privacy-settings-close" type="button">关闭</button>

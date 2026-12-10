@@ -6078,12 +6078,40 @@ $('service-status-btn').addEventListener('click', run(async () => {
   const status = await api.serviceStatus();
   notice(status.detail);
 }));
+let privacyWallpaperBusy = false;
+function renderPrivacyWallpaper(error = '') {
+  const hasWallpaper = profile?.privacyWallpaperSet === true;
+  $('privacy-wallpaper-status').textContent = error || (hasWallpaper
+    ? '已设置本机壁纸，下次开启防窥时生效。'
+    : '本机防窥显示纯黑。');
+  $('privacy-wallpaper-choose').disabled = privacyWallpaperBusy;
+  $('privacy-wallpaper-clear').disabled = privacyWallpaperBusy || !hasWallpaper;
+}
+
 $('privacy-settings-btn').addEventListener('click', () => {
   if (clientLocked()) return;
   $('privacy-auto-mute').checked = profile?.privacySettings?.autoMute === true;
   $('privacy-auto-start').checked = profile?.privacySettings?.autoStart === true;
+  renderPrivacyWallpaper();
   $('privacy-settings-dialog').showModal();
 });
+for (const action of ['choose', 'clear']) {
+  $(`privacy-wallpaper-${action}`).addEventListener('click', async () => {
+    if (privacyWallpaperBusy || clientLocked()) return;
+    privacyWallpaperBusy = true;
+    renderPrivacyWallpaper();
+    let error = '';
+    try {
+      const configured = await api.privacyWallpaper(action);
+      if (typeof configured === 'boolean') profile.privacyWallpaperSet = configured;
+    } catch (failure) {
+      error = errorMessage(failure);
+    } finally {
+      privacyWallpaperBusy = false;
+      renderPrivacyWallpaper(error);
+    }
+  });
+}
 $('privacy-settings-close').addEventListener('click', () => $('privacy-settings-dialog').close());
 $('privacy-settings-form').addEventListener('submit', run(async (event) => {
   event.preventDefault();

@@ -669,9 +669,9 @@ internal static partial class RemoteInput
     private static void Main(string[] args)
     {
 #if REMOTE_VIRTUAL_DISPLAY
-        if (args.Length == 1 && args[0] == "--privacy-curtain")
+        if ((args.Length == 1 || args.Length == 2) && args[0] == "--privacy-curtain")
         {
-            Environment.ExitCode = RemotePrivacyCurtain.Run();
+            Environment.ExitCode = RemotePrivacyCurtain.Run(args.Length == 2 ? args[1] : null);
             return;
         }
 #endif

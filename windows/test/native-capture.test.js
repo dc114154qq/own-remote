@@ -15,7 +15,90 @@ const size = { width: 1920, height: 1080 };
 const ready = { type: 'ready', x: -1920, y: 0, ...size };
 const packet = { type: 'frame', slot: 0, sequence: 1, ...size, timestampUs: 2000, ntHandle: '000000000000012c' };
 
-test('the signed answer and UDP startup do not wait for native capture configuration or a texture', async () => {
+test('desktop source reuse survives idle time and ignores enumeration from an old topology', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../app/main.js'), 'utf8');
+  const functions = source.slice(source.indexOf('let cachedDesktopSources'), source.indexOf("app.on('uu-invalidate-desktop-sources'"));
+  const requests = [];
+  let now = 0;
+  const { resolveDesktopSource, invalidateDesktopSources } = vm.runInNewContext(
+    functions + '\n({ resolveDesktopSource, invalidateDesktopSources })', {
+      desktopCapturer: { getSources: () => new Promise((resolve) => requests.push(resolve)) },
+      performance: { now: () => now }, findDisplay: () => true, process: { env: {} }, setTimeout
+    });
+  const first = resolveDesktopSource('primary');
+  invalidateDesktopSources(true);
+  const replacement = resolveDesktopSource('primary');
+  assert.equal(requests.length, 2);
+  requests[1]([{ display_id: 'primary', id: 'new' }]);
+  assert.equal((await replacement).id, 'new');
+  requests[0]([{ display_id: 'primary', id: 'old' }]);
+  assert.equal((await first).id, 'new');
+  now += 90_000;
+  assert.equal((await resolveDesktopSource('primary')).id, 'new');
+  assert.equal(requests.length, 2);
+});
+
+test('initial capture retries a stale source once with fresh approval and respects permission denial', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
+  const functions = source.slice(source.indexOf('async function acquireCapture('), source.indexOf('async function waitForCaptureFrame('));
+  for (const failure of ['NotReadableError', 'NotAllowedError']) {
+    const approvals = [];
+    const window = new EventTarget();
+    const current = { id: 'test' };
+    const acquire = vm.runInNewContext(functions + '\nacquireCapture', {
+      current, window, setTimeout, clearTimeout,
+      api: { async requestCapture(id, display, purpose, refresh) {
+        approvals.push(refresh);
+        window.dispatchEvent(new Event('remote-capture-approved'));
+      } },
+      navigator: { mediaDevices: { async getDisplayMedia() { throw new DOMException('capture', failure); } } }
+    });
+    await assert.rejects(acquire(current), { name: failure });
+    assert.deepEqual(approvals, failure === 'NotAllowedError' ? [false] : [false, true]);
+  }
+});
+
+test('startup capture discards stale screens and applies saved scaling before attaching live tracks', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
+  const body = source.slice(source.indexOf('async function attachStartupCapture('), source.indexOf('async function startHost('));
+  const quality = { width: 1280, height: 720, fps: 60, bitrateKbps: 4000 };
+  for (const outcome of ['closed', 'locked', 'switched', 'live']) {
+    const operations = [];
+    const video = { readyState: 'live', stop() { operations.push('stop'); } };
+    const call = {
+      desktopRevision: 1,
+      videoSender: { async replaceTrack(track) { assert.equal(track, video); operations.push('attach'); } }
+    };
+    const sandbox = {
+      current: call,
+      async acquireCapture() {
+        if (outcome === 'closed') sandbox.current = null;
+        if (outcome === 'locked') call.hostSecureDesktop = true;
+        if (outcome === 'switched') call.desktopRevision++;
+        return { getTracks: () => [video], getAudioTracks: () => [], getVideoTracks: () => [video] };
+      },
+      async setHostEncoding(session, requested, track) {
+        assert.equal(session, call);
+        assert.equal(requested, quality);
+        assert.equal(track, video);
+        operations.push('configure');
+        return true;
+      },
+      watchHostAudioTrack() {}, watchHostVideoTrack() {}, refreshHostOutputMute() {}
+    };
+    const attach = vm.runInNewContext(body + '\nattachStartupCapture', sandbox);
+    if (outcome === 'live') {
+      await attach(call, false, quality);
+      assert.deepEqual(operations, ['configure', 'attach']);
+      assert.equal(call.lastQuality, quality);
+    } else {
+      await assert.rejects(attach(call, false, quality), /桌面已切换/);
+      assert.deepEqual(operations, ['stop']);
+    }
+  }
+});
+
+test('the signed answer reserves media streams before capture and native upgrade waits for UDP', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
   const functions = source.slice(source.indexOf('function syncHostCursor('), source.indexOf('async function restoreHostVideo(')) +
     source.slice(source.indexOf('async function openHostNativeCapture('), source.indexOf('async function applyHostScreenMode(')) +
@@ -27,10 +110,17 @@ test('the signed answer and UDP startup do not wait for native capture configura
     const native = { kind: 'video', readyState: 'live' };
     const tracks = new Set(audioRequested ? [video, audio] : [video]);
     const stream = {
-      getTracks: () => [...tracks], getAudioTracks: () => [...tracks].filter((track) => track.kind === 'audio'),
+      getTracks: () => [...tracks], getVideoTracks: () => [video], getAudioTracks: () => [...tracks].filter((track) => track.kind === 'audio'),
       addTrack: (track) => tracks.add(track), removeTrack: (track) => tracks.delete(track),
     };
-    const sender = { track: null, async replaceTrack(track) { this.track = track; } };
+    const makeSender = () => ({
+      track: null,
+      setStreams(stream) { this.stream = stream; },
+      async replaceTrack(track) { this.track = track; },
+    });
+    const sender = makeSender();
+    const audioSender = makeSender();
+    const separateAudio = outcome === 'audio';
     const transceiver = { receiver: { track: video }, sender };
     const stopped = [];
     let answerSent = false;
@@ -41,13 +131,14 @@ test('the signed answer and UDP startup do not wait for native capture configura
     const requests = [];
     const call = { id: 'direct-session', restartCount: 0, directPathVerified: false, channel: { readyState: 'open' },
       rtc: {
-        async setRemoteDescription() {}, getTransceivers: () => [transceiver],
-        addTrack(track) { return track === video ? Object.assign(sender, { track }) : { track }; },
+        async setRemoteDescription() {}, getTransceivers: () => audioRequested
+          ? [transceiver, { sender: audioSender, receiver: { track: audio } }] : [transceiver],
         async createAnswer() { return { type: 'answer', sdp: 'answer' }; },
         async setLocalDescription(description) { this.localDescription = description; },
       },
     };
     const sandbox = {
+      MediaStream: class {}, refreshHostOutputMute() {},
       current: call, createCall: () => call, routeAllowed: (value) => value.directPathVerified, sameScreenMode,
       clearDeviceShortcut() {}, noteDescriptionCandidates() {}, async flushIncoming() {}, watchHostVideoTrack() {},
       sendHostDisplays() {}, configureStartupQuality: async () => {}, setHostEncoding: async () => {},
@@ -61,8 +152,10 @@ test('the signed answer and UDP startup do not wait for native capture configura
       async acquireCapture(_call, withAudio) { assert.equal(withAudio, audioRequested); return stream; },
       async publish(_call, kind) {
         assert.equal(kind, 'answer');
-        assert.equal(sender.track, video);
-        assert.equal(call.hostAudioTrack, audioRequested ? audio : undefined);
+        assert.equal(sender.track, null);
+        assert.equal(transceiver.direction, 'sendonly');
+        assert.ok(sender.stream);
+        if (audioRequested) assert.equal(sender.stream !== audioSender.stream, separateAudio);
         answerSent = true;
         return { cursorOverlay: true };
       },
@@ -74,8 +167,10 @@ test('the signed answer and UDP startup do not wait for native capture configura
       },
     };
     const { startHost, syncHostCursor } = vm.runInNewContext(`${functions}\n({ startHost, syncHostCursor })`, sandbox);
-    await startHost({ id: call.id, display: 'primary', sdp: 'offer', audioRequested, cursorOffer: true });
+    await startHost({ id: call.id, display: 'primary', sdp: 'offer', audioRequested, separateAudio, cursorOffer: true });
     assert.equal(answerSent, true);
+    assert.equal(call.hostAudioTrack, audioRequested ? audio : undefined);
+    assert.equal(audioSender.track, audioRequested ? audio : null);
     assert.equal(watchdog, true);
     assert.equal(call.descriptionApplied, true);
     assert.deepEqual(requests, []);

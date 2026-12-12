@@ -82,6 +82,7 @@ let powerBlockerId = null;
 let profile;
 let privateKey;
 let ws;
+let signalingRttMs;
 let signalConnectRevision = 0;
 let ready = false;
 let stopping = false;
@@ -1633,8 +1634,6 @@ function loadProfile() {
   if (fs.existsSync(file)) {
     profile = JSON.parse(safeStorage.decryptString(fs.readFileSync(file)));
     privateKey = createPrivateKey({ key: decode(profile.key), format: 'der', type: 'pkcs8' });
-    try { syncBootProfile(profile); }
-    catch (error) { app.whenReady().then(() => dialog.showErrorBox('开机被控不可用', error.message)); }
     return;
   }
 
@@ -2332,6 +2331,8 @@ async function permitHost(from, message, payload) {
   announce('host-offer', { id: session.id, peer: from, sdp, display: session.screen,
     permissions: session.permission, directOnly: true, relayFallback: session.relayFallback, separateAudio, audioRequested, cursorOffer,
     initialQuality, initialHdr: session.initialHdr,
+    // On short signaling paths the encoder can start sooner with a live track in the answer.
+    captureBeforeAnswer: signalingRttMs < 100 && payload.fastSignaling === true,
     secureDesktop: session.secureDesktop, privacyActive: privacyScreen?.session === session && privacyScreen.enabled, diagnosticId: diagnosticId(session) });
   for (const candidate of session.incoming) announce('candidate', { id: session.id, candidate });
   session.incoming = [];
@@ -2595,21 +2596,23 @@ async function connect() {
     perMessageDeflate: false
   });
   ws = connection;
-  let authSent = false;
+  let authSentAt;
   const authDeadline = setTimeout(() => connection.close(), 9000);
   connection.on('message', async (data, binary) => {
     if (ws !== connection || binary) return;
     try {
       const packet = JSON.parse(data.toString('utf8'));
-      if (packet.type === 'challenge' && !authSent && typeof packet.nonce === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(packet.nonce)) {
-        authSent = true;
+      if (packet.type === 'challenge' && authSentAt === undefined && typeof packet.nonce === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(packet.nonce)) {
+        authSentAt = performance.now();
         send({ type: 'auth', id: profile.id, signature: signBytes(Buffer.from('uu-auth-v1\n' + packet.nonce)) });
-      } else if (packet.type === 'ready' && authSent && !ready) {
+        // WebSocket ordering keeps this query behind authentication without another round trip.
+        requestDevicePresence();
+      } else if (packet.type === 'ready' && authSentAt !== undefined && !ready) {
+        signalingRttMs = performance.now() - authSentAt;
         clearTimeout(authDeadline);
         ready = true;
         announce('online');
         onlineDeviceIds = new Set();
-        requestDevicePresence();
       } else if (ready && packet.type === 'devices' && Array.isArray(packet.devices)) {
         const known = new Set(localDevices().map(({ id }) => id));
         onlineDeviceIds = new Set(packet.devices.filter((entry) => entry?.online === true && known.has(entry.id))
@@ -4221,6 +4224,7 @@ function bindIpc() {
         ? startupVideoQuality(videoQualityChoice(profile.videoQualityByOrigin, profile.origin, session.peer)) : undefined;
       if (!restart) session.initialQuality = initialQuality;
       return forward(session, kind, { sdp, permissions: session.requested, proof, issuedAt: Date.now(), restart,
+        fastSignaling: signalingRttMs < 100,
         directOnly: !turn,
         relayFallback: !restart && session.wantsRelayFallback ? true : undefined,
         cursorOverlay: session.cursorOffer || undefined,
@@ -4432,7 +4436,7 @@ function bindIpc() {
     stopSessionHdrMedia(active);
     return true;
   });
-  handle('remote:capture-request', async ({ id, display, purpose }) => {
+  handle('remote:capture-request', async ({ id, display, purpose, refresh }) => {
     if (!canShareScreen() || active.id !== id) throw Error('本次连接未授权屏幕共享。');
     const session = active;
     if (purpose !== undefined && purpose !== 'preview') throw Error('屏幕采集用途无效。');
@@ -4449,6 +4453,7 @@ function bindIpc() {
     if (session.switchCapture?.expires > now) throw Error('正在切换主显示器。');
     const grant = { display: target, preview, generation: session.appRouteGeneration || 0,
       expires: now + DISPLAY_CAPTURE_MS, started: false };
+    if (refresh === true) app.emit('uu-invalidate-desktop-sources', false);
     session.captureRequest = grant;
     session.switchCapture = undefined;
     try {
@@ -4640,49 +4645,42 @@ function createWindow() {
   function invalidateDesktopSources(rewarm = false) {
     desktopSourcesRevision++;
     cachedDesktopSources = null;
-    if (rewarm && !process.env.UU_QA_DIR) void refreshDesktopSources(true);
+    desktopSourcesInFlight = null;
+    if (rewarm && !process.env.UU_QA_DIR) void refreshDesktopSources();
   }
-  async function refreshDesktopSources(force = false) {
-    if (!force && cachedDesktopSources && performance.now() - cachedDesktopSources.updatedAt < 15_000) {
-      return cachedDesktopSources.sources;
-    }
+  async function refreshDesktopSources() {
     if (desktopSourcesInFlight) return desktopSourcesInFlight;
     const revision = desktopSourcesRevision;
-    desktopSourcesInFlight = desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
+    const pending = desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
       .then((sources) => {
         if (revision !== desktopSourcesRevision) return [];
-        cachedDesktopSources = { sources, updatedAt: performance.now() };
+        cachedDesktopSources = sources;
         return sources;
       })
       .catch(() => [])
-      .finally(() => { desktopSourcesInFlight = null; });
-    return desktopSourcesInFlight;
+      .finally(() => {
+        if (desktopSourcesInFlight === pending) desktopSourcesInFlight = null;
+      });
+    desktopSourcesInFlight = pending;
+    return pending;
   }
   async function resolveDesktopSource(displayId) {
-    if (process.env.UU_QA_DIR) {
-      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
-      return sources.find((item) => item.display_id === displayId);
-    }
-    if (cachedDesktopSources && performance.now() - cachedDesktopSources.updatedAt < 60_000) {
-      const hit = cachedDesktopSources.sources.find((item) => item.display_id === displayId);
-      if (hit) {
-        if (performance.now() - cachedDesktopSources.updatedAt >= 15_000) void refreshDesktopSources(true);
-        return hit;
-      }
-    }
+    // Display events invalidate these IDs. Re-enumerating on a timer can stall the first frame.
     const deadline = performance.now() + 1700;
     do {
+      const cached = cachedDesktopSources?.find((item) => item.display_id === displayId);
+      if (cached && findDisplay(displayId)) return cached;
       const revision = desktopSourcesRevision;
-      const sources = await refreshDesktopSources(true);
+      const sources = await refreshDesktopSources();
       const source = sources.find((item) => item.display_id === displayId);
-      if (source) return source;
+      if (source && revision === desktopSourcesRevision) return source;
       if (revision === desktopSourcesRevision ||
           !findDisplay(displayId) || performance.now() >= deadline) return;
       await new Promise((resolve) => setTimeout(resolve, 100));
     } while (performance.now() < deadline);
   }
   app.on('uu-invalidate-desktop-sources', (rewarm) => invalidateDesktopSources(rewarm === true));
-  if (!process.env.UU_QA_DIR) void refreshDesktopSources(true);
+  if (!process.env.UU_QA_DIR) void refreshDesktopSources();
   win.webContents.session.setDisplayMediaRequestHandler(async (request, callback) => {
     const session = active;
     const grant = session?.captureRequest;
@@ -4779,6 +4777,7 @@ function onWindowsLocked() {
 
 async function resumeHosting(locked) {
   windowsSessionLocked = hostingPaused = locked;
+  if (!locked) app.emit('uu-invalidate-desktop-sources', true);
   const session = active;
   if (!locked && session?.secureDesktop) {
     session.secureDesktop = false;
@@ -4831,6 +4830,9 @@ app.whenReady().then(() => {
   bindIpc();
   registerBossShortcut();
   createWindow();
+  // Start loading the renderer before synchronizing the service, still before processing any IPC.
+  try { syncBootProfile(profile); }
+  catch (error) { dialog.showErrorBox('开机被控不可用', error.message); }
   if (deviceShortcutsSupported) {
     const cli = path.join(path.dirname(process.execPath), 'uu-remote-cli.exe');
     if (fs.existsSync(cli)) stopCliBridge = startCliBridge(cli, dispatchCli);

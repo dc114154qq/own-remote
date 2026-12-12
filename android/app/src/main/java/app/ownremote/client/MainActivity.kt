@@ -234,7 +234,10 @@ open class MainActivity : Activity() {
     private var attempt: RemoteSession? = null
     private var fileAttempt: RemoteSession? = null
     private var preparedDesktopOffer: PreparedDesktopOffer? = null
+    private var suggestedDesktopOffer: DesktopOfferTarget? = null
     private var prepareDesktopOfferTask: Runnable? = null
+    private var mediaStartupError: String? = null
+    private val mediaReady get() = androidScreenShare != null
     private var androidScreenShare: AndroidScreenShare? = null
     private lateinit var shareScreenButton: Button
     private var physicalKeyboardListenerRegistered = false
@@ -401,11 +404,8 @@ open class MainActivity : Activity() {
         val actions = touchEngine.onLongPress(SystemClock.uptimeMillis())
         dispatchPointerActions(active, actions)
     }
-    private val autoReconnect = Runnable {
-        if (!destroying && !signaling.ready && preferences.getBoolean("registered", false)) {
-            connect(manual = false)
-        }
-    }
+    private var signalingRetryPending = false
+    private val autoReconnect = Runnable { resumeSignaling() }
     private val refresh = object : Runnable {
         override fun run() {
             if (signaling.ready) requestDevicePresence()
@@ -438,7 +438,27 @@ open class MainActivity : Activity() {
             capturedMouseSensitivity = preferences.getFloat("captured_mouse_sensitivity", 1.0f).coerceIn(0.4f, 2.5f)
         }
         try {
-            RemotePreviewCache.sweepOnce(applicationContext.cacheDir)
+            // Start native media setup alongside identity loading, signaling and the device list.
+            background.execute {
+                val result = runCatching { createStartupMedia() }
+                // Activity's handler still delivers this cleanup after session callbacks are removed.
+                runOnUiThread {
+                    if (destroying || isFinishing || !::renderer.isInitialized) {
+                        result.getOrNull()?.release()
+                    } else {
+                        result.mapCatching { attachStartupMedia(it) }.onFailure {
+                            val message = "音视频初始化失败，请重新打开应用。"
+                            mediaStartupError = message
+                            cancelDeviceShortcut()
+                            status(message)
+                        }.onSuccess {
+                            if (shortcutTarget != null) lastDevicesEvent?.let(::connectDeviceShortcut)
+                            else scheduleDesktopOffer(suggestedDesktopOffer)
+                        }
+                    }
+                }
+            }
+            background.execute { RemotePreviewCache.sweepOnce(applicationContext.cacheDir) }
             identity = DeviceIdentity(this)
             background.execute { ClipboardImageProvider.cleanup(applicationContext) }
             signaling = createSignaling(identity, ::onSignal, ::signalingLost)
@@ -447,34 +467,58 @@ open class MainActivity : Activity() {
                 activeOrigin = preferences.getString("origin", "").orEmpty()
                 if (activeOrigin.isNotEmpty()) signaling.connect(activeOrigin)
             }
-            PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(this)
-                .setEnableInternalTracer(false).createInitializationOptions())
-            egl = EglBase.create()
-            val audioDevice = createProbeAudioDeviceModule() ?: remoteAudioDeviceBuilder().createAudioDeviceModule()
-            try {
-                factory = PeerConnectionFactory.builder()
-                    .apply {
-                        setFieldTrials(buildWebRtcFieldTrials(forceReceivePlayoutDelay = forceVideoPlayoutDelay))
-                        setAudioDeviceModule(audioDevice)
-                    }
-                    .setVideoDecoderFactory(RemoteVideoDecoderFactory(egl.eglBaseContext))
-                    .createPeerConnectionFactory()
-            } finally {
-                audioDevice.release()
-            }
             buildUi()
-            androidScreenShare = AndroidScreenShare(this, identity, signaling, factory, egl.eglBaseContext,
-                origin = { activeOrigin }, canRespond = { foreground && attempt == null && !isFinishing },
-                changed = { message ->
-                    shareScreenButton.text = if (androidScreenShare?.busy() == true) "停止屏幕共享" else "共享本机屏幕"
-                    status(message)
-                })
             if (registered) showCachedDevices()
             handleDeviceShortcut(intent)
             main.postDelayed(refresh, 5_000)
         } catch (_: Exception) {
             setContentView(label("应用无法安全启动。请检查系统密钥或 WebRTC 组件。", 16f))
         }
+    }
+
+    private class StartupMedia(val egl: EglBase, val factory: PeerConnectionFactory) {
+        fun release() {
+            factory.dispose()
+            egl.release()
+        }
+    }
+
+    private fun createStartupMedia(): StartupMedia {
+        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(applicationContext)
+            .setEnableInternalTracer(false).createInitializationOptions())
+        val context = EglBase.create()
+        try {
+            val audioDevice = createProbeAudioDeviceModule() ?: remoteAudioDeviceBuilder().createAudioDeviceModule()
+            try {
+                val connectionFactory = PeerConnectionFactory.builder()
+                    .apply {
+                        setFieldTrials(buildWebRtcFieldTrials(forceReceivePlayoutDelay = forceVideoPlayoutDelay))
+                        setAudioDeviceModule(audioDevice)
+                    }
+                    .setVideoDecoderFactory(RemoteVideoDecoderFactory(context.eglBaseContext))
+                    .createPeerConnectionFactory()
+                return StartupMedia(context, connectionFactory)
+            } finally {
+                audioDevice.release()
+            }
+        } catch (failure: Throwable) {
+            context.release()
+            throw failure
+        }
+    }
+
+    private fun attachStartupMedia(media: StartupMedia) {
+        egl = media.egl
+        factory = media.factory
+        renderer.init(egl.eglBaseContext, null)
+        observesFirstSwap = observeFirstVideoSwap()
+        androidScreenShare = AndroidScreenShare(this, identity, signaling, factory, egl.eglBaseContext,
+            origin = { activeOrigin }, canRespond = { foreground && attempt == null && !isFinishing },
+            changed = { message ->
+                shareScreenButton.text = if (androidScreenShare?.busy() == true) "停止屏幕共享" else "共享本机屏幕"
+                status(message)
+            })
+        shareScreenButton.isEnabled = true
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -499,13 +543,22 @@ open class MainActivity : Activity() {
     }
 
     private fun queueDeviceConnection(target: DeviceShortcutTarget) {
+        mediaStartupError?.let {
+            status(it)
+            return
+        }
         cancelReconnect()
         main.removeCallbacks(shortcutTimeout)
         shortcutTarget = target
         updatePendingConnectionButton()
         status("正在确认电脑在线状态…")
         main.postDelayed(shortcutTimeout, 20_000L)
-        if (signaling.ready) requestDevicePresence()
+        resumeSignaling()
+        if (signaling.ready) {
+            if (target.peer in onlineDeviceIds && lastDevicesEvent != null) {
+                lastDevicesEvent?.let(::connectDeviceShortcut)
+            } else requestDevicePresence()
+        }
     }
 
     private fun deviceShortcutPreflightError(target: DeviceShortcutTarget): String? =
@@ -519,7 +572,7 @@ open class MainActivity : Activity() {
 
     private fun connectDeviceShortcut(event: JSONObject) {
         val target = shortcutTarget ?: return
-        if (!foreground || !signaling.ready) return
+        if (!foreground || !signaling.ready || !mediaReady) return
         deviceShortcutPreflightError(target)?.let {
             cancelDeviceShortcut(it)
             return
@@ -557,8 +610,17 @@ open class MainActivity : Activity() {
     private fun scheduleReconnect() {
         if (destroying || !preferences.getBoolean("registered", false)) return
         main.removeCallbacks(autoReconnect)
+        signalingRetryPending = true
         main.postDelayed(autoReconnect, reconnectDelayMs)
         reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(10_000L)
+    }
+
+    private fun resumeSignaling() {
+        if (!signalingRetryPending || activeOrigin.isEmpty() || destroying) return
+        signalingRetryPending = false
+        main.removeCallbacks(autoReconnect)
+        // Retry the registered endpoint, never an unsubmitted edit in the server field.
+        signaling.connect(activeOrigin)
     }
 
     private fun signalingLost(recoverable: Boolean) {
@@ -641,6 +703,7 @@ open class MainActivity : Activity() {
             setTypeface(null, android.graphics.Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         shareScreenButton = compactLightButton("共享屏幕") { androidScreenShare?.open(lastDevicesEvent) }
+        shareScreenButton.isEnabled = false
         lobbyHeader.addView(shareScreenButton, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
         serverSetupToggleButton = compactLightButton("服务器设置") {
             serverSetupExpanded = !serverSetupExpanded
@@ -690,7 +753,7 @@ open class MainActivity : Activity() {
             topMargin = dp(4); bottomMargin = dp(12)
         })
         val actions = row()
-        actions.addView(button("连接服务器") { connect(manual = true) }, weighted().apply { marginEnd = dp(6) })
+        actions.addView(button("连接服务器") { connect() }, weighted().apply { marginEnd = dp(6) })
         actions.addView(primaryButton("添加本机") { enrollmentDialog() }, weighted().apply { marginEnd = dp(6) })
         actions.addView(button("网络代理") { signalProxyDialog() }, weighted())
         serverSetupCard.addView(actions)
@@ -760,16 +823,15 @@ open class MainActivity : Activity() {
                 }
             }
         }
+        val supportsHdr = sessionHdrDecoder() != null
         renderer = createSessionRenderer().apply {
             contentDescription = "远程 Windows 画面"
             isClickable = false
             isFocusable = false
-            if (sessionHdrDecoder() != null) setZOrderMediaOverlay(true)
-            init(egl.eglBaseContext, null)
+            if (supportsHdr) setZOrderMediaOverlay(true)
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             setEnableHardwareScaler(false)
         }
-        observesFirstSwap = observeFirstVideoSwap()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             renderer.holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) = updateVideoRefreshRate()
@@ -777,7 +839,7 @@ open class MainActivity : Activity() {
                 override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
             })
         }
-        if (sessionHdrDecoder() != null) {
+        if (supportsHdr) {
             hdrViewerSurface = HdrViewerSurface(renderer) { updateVideoRefreshRate() }.also { hdr ->
                 viewer.addView(hdr.view, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             }
@@ -2998,15 +3060,14 @@ open class MainActivity : Activity() {
         }
     }
 
-    private fun connect(manual: Boolean = true) {
+    private fun connect() {
         val origin = readOrigin() ?: return
         discardDesktopOffer()
         main.removeCallbacks(autoReconnect)
-        if (manual) {
-            reconnectDelayMs = 2_000L
-            cancelDeviceShortcut()
-            shortcutPreflightError = null
-        }
+        signalingRetryPending = false
+        reconnectDelayMs = 2_000L
+        cancelDeviceShortcut()
+        shortcutPreflightError = null
         if (androidScreenShare?.busy() == true) androidScreenShare?.stop("服务器已切换，屏幕共享已结束")
         attempt?.close()
         if (activeOrigin != origin) {
@@ -3021,12 +3082,7 @@ open class MainActivity : Activity() {
         activeOrigin = origin
         preferences.edit().putString("origin", origin).apply()
         hideKeyboard()
-        status(when {
-            reconnectRequest != null -> "正在重新连接电脑…"
-            shortcutTarget != null -> "正在确认电脑在线状态…"
-            manual -> "正在刷新设备状态…"
-            else -> shortcutPreflightError ?: ""
-        })
+        status(if (reconnectRequest != null) "正在重新连接电脑…" else "正在刷新设备状态…")
         lastDevicesEvent = null
         signaling.connect(origin)
         showCachedDevices()
@@ -3150,7 +3206,7 @@ open class MainActivity : Activity() {
                         endpoint.setText(origin)
                         serverSetupExpanded = false
                         syncServerSetupVisibility()
-                        connect(manual = true)
+                        connect()
                     } else {
                         status("添加失败，请检查服务器地址或申请新的添加码")
                     }
@@ -3170,7 +3226,6 @@ open class MainActivity : Activity() {
                     enrollmentComplete -> "本机已添加"
                     else -> shortcutPreflightError ?: ""
                 })
-                requestDevicePresence()
             }
             "devices" -> {
                 val entries = event.optJSONArray("devices") ?: return
@@ -3246,8 +3301,7 @@ open class MainActivity : Activity() {
     }
 
     private fun requestDevicePresence() {
-        val peers = identity.localDeviceIds(activeOrigin)
-        signaling.send(JSONObject().put("type", "list").put("peers", org.json.JSONArray(peers)))
+        signaling.requestPresence(activeOrigin)
     }
 
     private fun showLocalDeviceId() {
@@ -3360,9 +3414,10 @@ open class MainActivity : Activity() {
             devices.addView(button("已删除设备（${removed.size}）") { showRemovedDevices(origin, removed) })
         }
         val visible = parsed.filter { entry -> groupFilter == null || groups.groupFor(entry.id)?.id.orEmpty() == groupFilter }
-        val trustedOnline = visible.filter { it.online && identity.quickPermissions(origin, it.id) != null }
-        val nextPeer = trustedOnline.maxByOrNull { it.recent }?.id
+        val trusted = visible.filter { (it.online || cached) && identity.quickPermissions(origin, it.id) != null }
+        val nextPeer = trusted.maxByOrNull { it.recent }?.id
         val target = nextPeer?.let { DesktopOfferTarget(origin, it, identity.savedAudioMode(origin, it) == AudioMode.SILENT) }
+        suggestedDesktopOffer = target
         scheduleDesktopOffer(target)
         for (entry in visible) {
             val peer = entry.id
@@ -3393,7 +3448,7 @@ open class MainActivity : Activity() {
             }
             val onConnectTap: () -> Unit = {
                 if (origin == activeOrigin) {
-                    if (cached && identity.quickPermissions(origin, peer) != null) {
+                    if ((cached || !mediaReady) && identity.quickPermissions(origin, peer) != null) {
                         DeviceShortcutTarget.parse(origin, peer)?.let(::queueDeviceConnection)
                     } else if (online && signaling.ready && !beginRememberedConnection(origin, peer, deviceName)) {
                         pairDialog(peer, deviceName, online)
@@ -3995,7 +4050,7 @@ open class MainActivity : Activity() {
         main.post(task)
     }
 
-    private fun canPrepareDesktopOffer(): Boolean = foreground && !destroying && signaling.ready &&
+    private fun canPrepareDesktopOffer(): Boolean = mediaReady && foreground && !destroying &&
         attempt == null && fileAttempt == null && !inSession && lobbyView.visibility == View.VISIBLE &&
         reconnectRequest == null && shortcutTarget == null && androidScreenShare?.busy() != true
 
@@ -4024,6 +4079,11 @@ open class MainActivity : Activity() {
         wirelessDisplaySpec: Triple<Int, Int, Int>? = null,
         requireAndroidShare: Boolean = false,
     ) {
+        if (!mediaReady) {
+            secret?.fill(0)
+            status(mediaStartupError ?: "正在准备音视频，请稍后再试")
+            return
+        }
         if (androidScreenShare?.busy() == true) {
             secret?.fill(0)
             status("请先停止本机屏幕共享")
@@ -6056,7 +6116,7 @@ open class MainActivity : Activity() {
             signaling.updateProxy(draft)
             dialog.dismiss()
             showNotice("网络代理设置已应用")
-            if (preferences.getBoolean("registered", false)) connect(manual = true)
+            if (preferences.getBoolean("registered", false)) connect()
         }
     }
 
@@ -7005,6 +7065,8 @@ open class MainActivity : Activity() {
         }
         attempt?.refreshClipboardImages()
         startDefaultNetworkObserver()
+        resumeSignaling()
+        scheduleDesktopOffer(suggestedDesktopOffer)
         if ((shortcutTarget != null || lastDevicesEvent != null) && signaling.ready) requestDevicePresence()
     }
 

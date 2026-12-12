@@ -2007,6 +2007,7 @@ internal class RemoteSession(
                             .put("permissions", JSONArray(requested))
                             .put("issuedAt", System.currentTimeMillis())
                             .put("directOnly", !usingRelay)
+                        if (!restart && !dataOnly) body.put("fastSignaling", signaling.fastSignaling)
                         if (!restart && allowRelayFallback && !dataOnly && !requireAndroidShare) body.put("relayFallback", true)
                         if (separateAudio) body.put("separateAudio", true)
                         if (!dataOnly && "view" in requested) body.put("cursorOverlay", true)

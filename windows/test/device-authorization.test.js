@@ -61,6 +61,7 @@ function fixture(nativeWorker) {
     allowHosting = ready = true;
     ws = { readyState: 1, send: (value) => data.outgoing.push(JSON.parse(value)) };
     bindIpc();
+    data.setSignalRtt = (ms) => { signalingRttMs = ms; };
     data.setCode = (secret) => { hostCode = { secret, expires: Date.now() + 10000 }; };
     data.startupHosting = (name, savedDisplay) => {
       profile.name = name;
@@ -139,10 +140,10 @@ function fixture(nativeWorker) {
     const text = Buffer.from(['uu-signal-v1', viewer.id, host.id, kind, id, body].join('\n'));
     return data.receive(viewer.id, { kind, session: id, body, signature: sign(null, text, viewer.key).toString('base64url') });
   }
-  async function offer({ permissions = ['view', 'input'], secret, fileOnly = false, initialQuality, initialHdr, cursorOverlay, preferredDisplay } = {}) {
+  async function offer({ fastSignaling, permissions = ['view', 'input'], secret, fileOnly = false, initialQuality, initialHdr, cursorOverlay, preferredDisplay } = {}) {
     const id = randomBytes(16).toString('base64url');
     const text = fileOnly ? `v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 ${fingerprint}\r\n` : sdp;
-    await peerSignal('offer', id, { issuedAt: Date.now(), directOnly: true, sdp: text, permissions, initialQuality, initialHdr, cursorOverlay,
+    await peerSignal('offer', id, { fastSignaling, issuedAt: Date.now(), directOnly: true, sdp: text, permissions, initialQuality, initialHdr, cursorOverlay,
       preferredDisplay, proof: secret && data.proof(secret, id) });
     return id;
   }
@@ -164,6 +165,17 @@ test('registered devices host on the primary screen by default and a saved stop 
   await f.ipc('remote:hosting', { enabled: false });
   assert.equal(f.saved().startupDisplay, null);
   assert.equal(f.startupHosting('Fixture', f.saved().startupDisplay), undefined);
+});
+
+test('short signaling paths attach the screen before answering, slow or unknown paths overlap capture', async () => {
+  for (const [rtt, fastSignaling] of [[undefined, true], [25, true], [25, false], [25, undefined], [220, true]]) {
+    const f = fixture();
+    f.trustController(['view', 'input']);
+    f.setSignalRtt(rtt);
+    const id = await f.offer({ fastSignaling });
+    const offer = f.events.find((event) => event.type === 'host-offer' && event.id === id);
+    assert.equal(offer.captureBeforeAnswer, rtt === 25 && fastSignaling === true);
+  }
 });
 
 test('default ordinary privacy opens before the trusted offer and preserves the capture and input', async () => {

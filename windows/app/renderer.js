@@ -2509,6 +2509,11 @@ async function applyHostQuality(call, event) {
   const now = performance.now();
   if (!quality || !call.permissions.includes('view') ||
       (request !== undefined && (typeof request !== 'string' || request.length !== 22 || !qualityId.test(request)))) return;
+  if (call.startingCapture) {
+    // A controller may restore its saved quality as soon as the data channel opens.
+    call.startupQualityRequest = event;
+    return;
+  }
   if (call.privacyChanging) {
     call.privacyQuality = event;
     return;
@@ -4479,6 +4484,7 @@ function scheduleDirectRestart(call) {
 async function acquireCapture(call, withAudio = true, display, purpose) {
   return new Promise((resolve, reject) => {
     let expired = false;
+    let refreshed = false;
     const cancel = (error) => {
       expired = true;
       clearTimeout(deadline);
@@ -4505,14 +4511,22 @@ async function acquireCapture(call, withAudio = true, display, purpose) {
           resolve(stream);
         }
       } catch (error) {
-        if (!expired) cancel(error);
+        if (expired) return;
+        if (!refreshed && current === call && !display && !purpose && !call.hostSecureDesktop &&
+            (error.name === 'NotReadableError' || error.name === 'NotFoundError')) {
+          refreshed = true;
+          request();
+        } else cancel(error);
       }
     }
 
-    window.addEventListener('remote-capture-approved', capture, { once: true });
-    api.requestCapture(call.id, display, purpose).catch((error) => {
-      if (call.cancelCapture === cancel) cancel(error);
-    });
+    function request() {
+      window.addEventListener('remote-capture-approved', capture, { once: true });
+      api.requestCapture(call.id, display, purpose, refreshed).catch((error) => {
+        if (call.cancelCapture === cancel) cancel(error);
+      });
+    }
+    request();
   });
 }
 
@@ -4603,9 +4617,12 @@ async function startControllerCall(id, peer, requested, directOnly, diagnosticId
     pendingPeer = undefined;
     const call = createCall(id, 'controller', peer, requested, directOnly, diagnosticId);
     call.audioMode = audioMode;
+    const [saved, keyMapping] = await Promise.all([
+      call.dataOnly ? null : api.sessionVideoQuality({ id }).catch(() => null),
+      requested.includes('input') ? api.keyMapping({ peer, origin: profile.origin }) : null
+    ]);
+    if (!isActiveCall(call)) return;
     if (!call.dataOnly) {
-      const saved = await api.sessionVideoQuality({ id }).catch(() => null);
-      if (current !== call) return;
       call.qualityControl = { saved: verifiedQualityPreference(saved), requests: makeQualityRequests() };
       showQualitySelection(call, call.qualityControl.saved || autoQuality, call.qualityControl.saved);
     }
@@ -4624,10 +4641,8 @@ async function startControllerCall(id, peer, requested, directOnly, diagnosticId
         (code, down) => sendPreviewControllerInput(call.previewInputOwner, { type: 'key', code, down }),
         () => { if (current === call) releaseInput(); }
       );
-      const rows = await api.keyMapping({ peer, origin: profile.origin });
-      if (current !== call) return;
-      call.keyboard.configure(rows);
-      call.previewKeyboard.configure(rows);
+      call.keyboard.configure(keyMapping);
+      call.previewKeyboard.configure(keyMapping);
     }
     if (preferences) {
       if (!call.dataOnly) {
@@ -4805,8 +4820,32 @@ async function showLockedMedia(call) {
   }
 }
 
+async function attachStartupCapture(call, wantsAudio, deferredQuality) {
+  const revision = call.desktopRevision;
+  const stream = await acquireCapture(call, wantsAudio);
+  const valid = () => current === call && !call.hostSecureDesktop && call.desktopRevision === revision;
+  if (!valid()) {
+    for (const track of stream.getTracks()) track.stop();
+    throw Error('启动采集时桌面已切换。');
+  }
+  call.local = stream;
+  const [video] = stream.getVideoTracks();
+  const [audio] = stream.getAudioTracks();
+  if (!video || video.readyState !== 'live') throw Error('屏幕采集未启动。');
+  video.contentHint = 'motion';
+  if (deferredQuality) {
+    const applied = await setHostEncoding(call, deferredQuality, video).catch(() => false);
+    if (!valid()) return;
+    if (applied) call.lastQuality = deferredQuality;
+  }
+  watchHostVideoTrack(call, video);
+  watchHostAudioTrack(call, audio);
+  await Promise.all([call.videoSender.replaceTrack(video), audio && call.audioSender?.replaceTrack(audio)]);
+  if (valid()) void refreshHostOutputMute(call);
+}
+
 async function startHost({ id, peer, sdp, display, permissions, directOnly, separateAudio, audioRequested, cursorOffer,
-  initialQuality, initialHdr, diagnosticId, relayFallback, secureDesktop, privacyActive }) {
+  initialQuality, initialHdr, diagnosticId, relayFallback, secureDesktop, privacyActive, captureBeforeAnswer }) {
   clearDeviceShortcut();
   const call = createCall(id, 'host', peer, permissions, directOnly, diagnosticId);
   call.relayFallback = relayFallback === true;
@@ -4828,25 +4867,46 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     const transceivers = call.rtc.getTransceivers();
     const wantsAudio = audioRequested === true;
     const [primary, ...extraVideos] = transceivers.filter(({ receiver }) => receiver.track.kind === 'video');
-    if (call.hostSecureDesktop) call.lockedMedia = createLockedMedia(wantsAudio);
-    const stream = call.lockedMedia?.stream ?? await acquireCapture(call, wantsAudio);
-    if (current !== call) {
-      for (const track of stream.getTracks()) track.stop();
-      return;
-    }
-    call.local = stream;
-    if (!call.lockedMedia) watchHostAudioTrack(call, stream.getAudioTracks()[0]);
-    if (current !== call) return;
-    for (const track of stream.getTracks()) {
-      const mediaStream = separateAudio && track.kind === 'audio' ? new MediaStream([track]) : stream;
-      const sender = call.rtc.addTrack(track, mediaStream);
-      if (track.kind === 'video') {
-        track.contentHint = 'motion';
-        call.videoSender = sender;
-        const transceiver = call.rtc.getTransceivers().find((item) => item.sender === sender);
-        preferHardwareVideoCodecs(transceiver, 'send');
-        watchHostVideoTrack(call, track);
-      } else if (track.kind === 'audio') call.audioSender = sender;
+    const startupQuality = startupVideoQuality(initialQuality, { allowHdr: Boolean(initialHdr) });
+    const audio = transceivers.find(({ receiver }) => receiver.track.kind === 'audio');
+    // HDR startup needs a signed quality acknowledgement. Scaling and presets need capture dimensions.
+    const needsDimensions = Boolean(startupQuality?.width || startupQuality?.preset);
+    const parallelCapture = !captureBeforeAnswer && !call.hostSecureDesktop && !(needsDimensions && startupQuality.hdr) &&
+      typeof primary?.sender.setStreams === 'function' && (!wantsAudio || typeof audio?.sender.setStreams === 'function');
+    const deferredQuality = parallelCapture && needsDimensions ? startupQuality : undefined;
+    if (parallelCapture) {
+      call.startingCapture = true;
+      const stream = new MediaStream();
+      primary.direction = 'sendonly';
+      primary.sender.setStreams(stream);
+      call.videoSender = primary.sender;
+      preferHardwareVideoCodecs(primary, 'send');
+      if (wantsAudio) {
+        audio.direction = 'sendonly';
+        audio.sender.setStreams(separateAudio ? new MediaStream() : stream);
+        call.audioSender = audio.sender;
+      }
+    } else {
+      if (call.hostSecureDesktop) call.lockedMedia = createLockedMedia(wantsAudio);
+      const stream = call.lockedMedia?.stream ?? await acquireCapture(call, wantsAudio);
+      if (current !== call) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      call.local = stream;
+      if (!call.lockedMedia) watchHostAudioTrack(call, stream.getAudioTracks()[0]);
+      if (current !== call) return;
+      for (const track of stream.getTracks()) {
+        const mediaStream = separateAudio && track.kind === 'audio' ? new MediaStream([track]) : stream;
+        const sender = call.rtc.addTrack(track, mediaStream);
+        if (track.kind === 'video') {
+          track.contentHint = 'motion';
+          call.videoSender = sender;
+          const transceiver = call.rtc.getTransceivers().find((item) => item.sender === sender);
+          preferHardwareVideoCodecs(transceiver, 'send');
+          watchHostVideoTrack(call, track);
+        } else if (track.kind === 'audio') call.audioSender = sender;
+      }
     }
     if (cursorOffer && typeof api.startNativeCapture === 'function') {
       // Negotiate the overlay with the initial stream, then promote the authorized video track after UDP verification.
@@ -4864,14 +4924,23 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     call.previewTransceiver = call.previewSlots[0]?.transceiver;
     call.canSendCandidates = false;
     const answer = await call.rtc.createAnswer();
-    const startupQuality = startupVideoQuality(initialQuality, { allowHdr: Boolean(initialHdr) });
     // Some WebRTC senders expose their encoding parameters only after the local answer is set.
-    if (startupQuality) await setHostEncoding(call, startupQuality).catch(() => {});
+    if (startupQuality && !deferredQuality) await setHostEncoding(call, startupQuality).catch(() => {});
     if (current !== call) return;
     await call.rtc.setLocalDescription({ type: answer.type, sdp: tuneVideoSdp(answer.sdp) });
-    await configureStartupQuality(call, startupQuality);
-    const sent = await publish(call, 'answer', call.rtc.localDescription.sdp);
+    await configureStartupQuality(call, deferredQuality ? undefined : startupQuality);
     if (current !== call) return;
+    // The answer carries stream IDs only. ICE and DTLS can run while the first screen track opens.
+    const [sent] = await Promise.all([
+      publish(call, 'answer', call.rtc.localDescription.sdp),
+      parallelCapture && attachStartupCapture(call, wantsAudio, deferredQuality)
+    ]);
+    if (current !== call) return;
+    call.startingCapture = false;
+    if (call.startupQualityRequest && routeAllowed(call) && !call.hostSecureDesktop) {
+      void applyHostQuality(call, call.startupQualityRequest);
+    }
+    call.startupQualityRequest = undefined;
     if (sent.initialQualityApplied && startupQuality?.hdr) {
       void beginHostHdrMedia(call, initialHdr, true);
     }
@@ -4884,6 +4953,7 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     if (!call.directPathVerified) armRecoveryDeadline(call, directTimeout);
   } catch (error) {
     if (current === call) {
+      call.cancelCapture?.();
       await api.close(id);
       notice((call.fileOnly ? '无法建立文件传输会话。' : call.tcpOnly ? '无法建立独立端口映射会话。' : '无法共享选定显示器。') + errorMessage(error));
     }

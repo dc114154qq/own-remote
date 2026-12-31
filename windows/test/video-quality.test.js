@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
 const { autoQuality, defaultVideoFrameRate, maxCustomBitrateKbps, qualityResolutions, verifiedQuality, usesAutoQuality,
-  startupVideoQuality, confirmedStartupQuality, videoQualityChoice, updateVideoQualityChoice, presetBitrateLimit, hdrStreamSettings,
+  startupVideoQuality, confirmedStartupQuality, videoQualityChoice, updateVideoQualityChoice, presetBitrateLimit, hdrFrameSize, hdrStreamSettings,
   verifiedQualityPreference, controllerQualityForHost, customBitrateCapability, customBitrateProgress, customBitrateAt,
   inspectColorNegotiation, formatColorFeedback, makeQualityRequests, automaticResolutionAfterSlowFrames } = require('../app/video-quality');
 
@@ -122,6 +122,12 @@ test('the extracted Windows and Android preset table selects by pixel area and F
   assert.equal(verifiedQuality({ ...preset, bitrateKbps: 30_000 }), undefined);
 });
 
+test('HDR decoder dimensions follow the native even-sized frame for either orientation', () => {
+  assert.deepEqual(hdrFrameSize(2560, 1600, 1440), { encodedWidth: 2304, encodedHeight: 1440 });
+  assert.deepEqual(hdrFrameSize(1600, 2560, 1080), { encodedWidth: 1080, encodedHeight: 1728 });
+  assert.deepEqual(hdrFrameSize(1365, 767, 1440), { encodedWidth: 1364, encodedHeight: 766 });
+});
+
 test('HDR bitrate uses the actual source dimensions and receiver resolution limit', () => {
   assert.deepEqual(hdrStreamSettings({ preset: 'bluray' }, 2560, 1440, 2160),
     { fps: 60, bitrate: 38_000_000, height: 2160 });
@@ -136,7 +142,8 @@ test('HDR bitrate uses the actual source dimensions and receiver resolution limi
 test('remembered encoding limits apply before the signed answer and a refused preset falls back', async () => {
   const source = fs.readFileSync(require.resolve('../app/renderer.js'), 'utf8');
   const encodingCode = source.slice(source.indexOf('async function setHostEncoding('), source.indexOf('async function activeOutboundVideoCodec('));
-  const startCode = source.slice(source.indexOf('function createLockedMedia('), source.indexOf('const events = {'));
+  const startCode = source.slice(source.indexOf('const h264EncodingResults ='), source.indexOf('async function setHostEncoding(')) +
+    source.slice(source.indexOf('function createLockedMedia('), source.indexOf('const events = {'));
   for (const mode of ['ready', 'after-description', 'refused']) {
     const events = [];
     const track = { kind: 'video', getSettings: () => ({ width: 1920, height: 1080 }) };
@@ -295,6 +302,39 @@ test('the initial HDR worker gathers early and waits for the verified control ro
   assert.equal(call.pendingHdrEvent, undefined);
 });
 
+test('HDR restarts after a fast display switch are coalesced, cancellable and bound to the verified route', async () => {
+  const source = fs.readFileSync(require.resolve('../app/renderer.js'), 'utf8');
+  const media = source.slice(source.indexOf('function stopHostHdrMedia('), source.indexOf('async function applyAutomaticFrameBudget('));
+  for (const outcome of ['ready', 'cancel', 'display', 'route', 'restart']) {
+    const call = { id: 'session', displayId: 'new', restartCount: 0, establishedReported: true,
+      permissions: ['view'], lastQuality: { ...standard, hdr: true }, nextHdrMediaRequest: 750 };
+    const starts = [];
+    let now = 300;
+    let timer;
+    let verified = true;
+    const { beginHostHdrMedia, stopHostHdrMedia } = vm.runInNewContext(
+      media + '\n({beginHostHdrMedia, stopHostHdrMedia})', {
+        current: call, routeAllowed: () => verified, performance: { now: () => now },
+        setTimeout(fn, delay) { assert.equal(delay, 450); timer = fn; return fn; },
+        clearTimeout(id) { if (timer === id) timer = undefined; },
+        api: { startHdrMedia: async ({ request }) => { starts.push(request); return true; } }
+      });
+    const request = 'abcdefghijklmnopqrstuv';
+    await beginHostHdrMedia(call, { request: 'abcdefghijklmnopqrstu0' });
+    await beginHostHdrMedia(call, { request });
+    assert.equal(starts.length, 0);
+    assert.equal(call.pendingHdrStart.request, request);
+    if (outcome === 'cancel') stopHostHdrMedia(call, false);
+    if (outcome === 'display') call.displayId = 'other';
+    if (outcome === 'route') verified = false;
+    if (outcome === 'restart') call.restartCount++;
+    now = 750;
+    timer?.();
+    assert.deepEqual(starts, outcome === 'ready' ? [request] : []);
+    assert.equal(call.pendingHdrStart, undefined);
+  }
+});
+
 test('only the current request tuple, token and boolean outcome can complete a quality request', () => {
   const requests = makeQualityRequests();
   let published;
@@ -368,4 +408,32 @@ test('color negotiation inspection reports truthful 4:4:4/HDR activation and SDR
   assert.equal(completed.chroma444Active, false);
   assert.equal(completed.hdrActive, false);
   assert.match(formatColorFeedback(completed), /H264/);
+});
+
+test('automatic SDR and explicit high refresh start native media on a verified session', async () => {
+  const source = fs.readFileSync(require.resolve('../app/renderer.js'), 'utf8');
+  const host = source.slice(source.indexOf('async function beginHostHdrMedia('), source.indexOf('function sendHostHdrEvent('));
+  const viewer = source.slice(source.indexOf('function avcHeightLimit('), source.indexOf('async function receiveNativeOffer('));
+  for (const quality of [autoQuality, ...[90, 120, 144].map(fps => ({ ...autoQuality, fps }))]) {
+    const current = { id: 'active', permissions: ['view'], establishedReported: true, nativeAvcSupported: true,
+      lastQuality: quality.fps ? quality : undefined };
+    let request, started;
+    const sandbox = {
+      current, autoQuality, btoa, crypto: require('node:crypto').webcrypto, performance,
+      MediaStreamTrackProcessor: class {}, controllerQualityReady: () => true, routeAllowed: () => true,
+      stopNativeViewer() {}, setTimeout() {},
+      sendData: (_, data) => { request = data; return true; },
+      api: { startHdrMedia: async options => { started = options; return true; } }
+    };
+    const entry = vm.runInNewContext(host + viewer + '\n({requestNativeViewer, beginHostHdrMedia})', sandbox);
+    entry.requestNativeViewer(current, quality);
+    assert.ok(JSON.stringify(request).length <= 96);
+    await entry.beginHostHdrMedia(current, request);
+    assert.equal(started.avc, true);
+    assert.equal(started.quality.fps, quality.fps);
+    assert.equal(started.maxHeight, quality.fps ? 1440 : 2160);
+    assert.equal(hdrStreamSettings(quality, 2560, 1440, started.maxHeight).fps, quality.fps || 60);
+  }
+  assert.equal(hdrStreamSettings({ hdr: true, fps: 120 }, 3840, 2160, 2160).height, 2160);
+  assert.equal(hdrStreamSettings({ hdr: true, fps: 144 }, 3840, 2160, 2160).height, 1440);
 });

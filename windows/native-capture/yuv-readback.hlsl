@@ -49,3 +49,34 @@ uint ConvertHdr(float4 position : SV_Position) : SV_Target {
     float chroma = xy.x < halfWidth ? (pq.b - y) / 1.8814 : (pq.r - y) / 1.4746;
     return uint(round(clamp(512.0 + 896.0 * chroma, 64.0, 960.0)));
 }
+
+// NVENC consumes P010/NV12 directly. Render the two planes in GPU memory.
+float HdrLuma(float4 position : SV_Position) : SV_Target {
+    float y = dot(HdrPixel(uint2(position.xy)), float3(0.2627, 0.6780, 0.0593));
+    return round(64.0 + 876.0 * y) * (64.0 / 65535.0);
+}
+
+float2 HdrChroma(float4 position : SV_Position) : SV_Target {
+    uint2 xy = uint2(position.xy) * 2;
+    float3 pq = (HdrPixel(xy) + HdrPixel(xy + uint2(1,0)) +
+                 HdrPixel(xy + uint2(0,1)) + HdrPixel(xy + uint2(1,1))) * 0.25;
+    float y = dot(pq, float3(0.2627, 0.6780, 0.0593));
+    float2 uv = (pq.br - y) / float2(1.8814, 1.4746);
+    return round(clamp(512.0 + 896.0 * uv, 64.0, 960.0)) * (64.0 / 65535.0);
+}
+
+float3 SdrPixel(uint2 xy) {
+    return Capture.Load(int3(uint2((float2(xy) + 0.5) * SourcePerPixel), 0)).rgb;
+}
+
+float SdrLuma(float4 position : SV_Position) : SV_Target {
+    return (16.0 + 219.0 * dot(SdrPixel(uint2(position.xy)), float3(0.2126, 0.7152, 0.0722))) / 255.0;
+}
+
+float2 SdrChroma(float4 position : SV_Position) : SV_Target {
+    uint2 xy = uint2(position.xy) * 2;
+    float3 rgb = (SdrPixel(xy) + SdrPixel(xy + uint2(1,0)) +
+                  SdrPixel(xy + uint2(0,1)) + SdrPixel(xy + uint2(1,1))) * 0.25;
+    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    return (128.0 + 224.0 * (rgb.br - y) / float2(1.8556, 1.5748)) / 255.0;
+}

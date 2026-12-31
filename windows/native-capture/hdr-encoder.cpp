@@ -1,4 +1,6 @@
 #include "hdr-encoder.h"
+#include "encoder-planes.h"
+#include <d3d11_4.h>
 
 #include <Windows.h>
 #include <mfapi.h>
@@ -14,7 +16,7 @@ namespace {
 using winrt::check_hresult;
 using winrt::com_ptr;
 
-com_ptr<IMFMediaType> hdrType(REFGUID subtype, unsigned width, unsigned height, unsigned fps) {
+com_ptr<IMFMediaType> videoType(REFGUID subtype, unsigned width, unsigned height, unsigned fps, bool hdr) {
     com_ptr<IMFMediaType> type;
     check_hresult(MFCreateMediaType(type.put()));
     check_hresult(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
@@ -23,9 +25,9 @@ com_ptr<IMFMediaType> hdrType(REFGUID subtype, unsigned width, unsigned height, 
     check_hresult(MFSetAttributeRatio(type.get(), MF_MT_FRAME_RATE, fps, 1));
     check_hresult(MFSetAttributeRatio(type.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
     check_hresult(type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
-    check_hresult(type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020));
-    check_hresult(type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084));
-    check_hresult(type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10));
+    check_hresult(type->SetUINT32(MF_MT_VIDEO_PRIMARIES, hdr ? MFVideoPrimaries_BT2020 : MFVideoPrimaries_BT709));
+    check_hresult(type->SetUINT32(MF_MT_TRANSFER_FUNCTION, hdr ? MFVideoTransFunc_2084 : MFVideoTransFunc_709));
+    check_hresult(type->SetUINT32(MF_MT_YUV_MATRIX, hdr ? MFVideoTransferMatrix_BT2020_10 : MFVideoTransferMatrix_BT709));
     check_hresult(type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235));
     return type;
 }
@@ -73,6 +75,9 @@ void setNumber(ICodecAPI* codec, REFGUID key, ULONG number) {
 
 struct HdrEncoder::State {
     MediaFoundation media;
+    com_ptr<IMFDXGIDeviceManager> manager;
+    com_ptr<IMFVideoSampleAllocatorEx> allocator;
+    EncoderPlanes planes;
     com_ptr<IMFActivate> activation;
     com_ptr<IMFTransform> transform;
     com_ptr<IMFMediaEventGenerator> events;
@@ -83,18 +88,44 @@ struct HdrEncoder::State {
     unsigned outputCredits = 0;
     unsigned submitted = 0;
 
-    State(unsigned width, unsigned height, unsigned fps, unsigned bitrate)
+    State(unsigned width, unsigned height, unsigned fps, unsigned bitrate,
+          ID3D11Device* device = nullptr, unsigned sourceWidth = 0, unsigned sourceHeight = 0, bool hdr = true)
         : lumaSamples(width * height), fps(fps) {
-        const MFT_REGISTER_TYPE_INFO outputType{MFMediaType_Video, MFVideoFormat_HEVC};
+        const auto format = hdr ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+        const MFT_REGISTER_TYPE_INFO outputType{MFMediaType_Video, format};
         EncoderList list;
-        check_hresult(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            nullptr, &outputType, &list.data, &list.count));
-        auto output = hdrType(MFVideoFormat_HEVC, width, height, fps);
-        check_hresult(output->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_10));
+        const UINT flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+        auto output = videoType(format, width, height, fps, hdr);
+        const UINT profile = hdr ? UINT(eAVEncH265VProfile_Main_420_10) : UINT(eAVEncH264VProfile_High);
+        check_hresult(output->SetUINT32(MF_MT_MPEG2_PROFILE, profile));
         check_hresult(output->SetUINT32(MF_MT_AVG_BITRATE, bitrate));
-        auto input = hdrType(MFVideoFormat_P010, width, height, fps);
-        check_hresult(input->SetUINT32(MF_MT_DEFAULT_STRIDE, width * 2));
-        check_hresult(input->SetUINT32(MF_MT_SAMPLE_SIZE, lumaSamples * 3));
+        auto input = videoType(hdr ? MFVideoFormat_P010 : MFVideoFormat_NV12, width, height, fps, hdr);
+        check_hresult(input->SetUINT32(MF_MT_DEFAULT_STRIDE, width * (hdr ? 2 : 1)));
+        check_hresult(input->SetUINT32(MF_MT_SAMPLE_SIZE, hdr ? lumaSamples * 3 : lumaSamples * 3 / 2));
+        if (device) {
+            com_ptr<IDXGIAdapter> adapter;
+            com_ptr<IDXGIDevice> dxgi;
+            check_hresult(device->QueryInterface(__uuidof(IDXGIDevice), dxgi.put_void()));
+            check_hresult(dxgi->GetAdapter(adapter.put()));
+            DXGI_ADAPTER_DESC desc{};
+            check_hresult(adapter->GetDesc(&desc));
+            com_ptr<IMFAttributes> filter;
+            check_hresult(MFCreateAttributes(filter.put(), 1));
+            check_hresult(filter->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<BYTE*>(&desc.AdapterLuid), sizeof(LUID)));
+            check_hresult(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outputType, filter.get(), &list.data, &list.count));
+            UINT token = 0;
+            check_hresult(MFCreateDXGIDeviceManager(&token, manager.put()));
+            check_hresult(manager->ResetDevice(device, token));
+            com_ptr<ID3D11Multithread> guard;
+            check_hresult(device->QueryInterface(__uuidof(ID3D11Multithread), guard.put_void()));
+            guard->SetMultithreadProtected(TRUE);
+            planes.initialize(device, sourceWidth, sourceHeight, width, height, hdr);
+            check_hresult(MFCreateVideoSampleAllocatorEx(__uuidof(IMFVideoSampleAllocatorEx), allocator.put_void()));
+            check_hresult(allocator->SetDirectXManager(manager.get()));
+            check_hresult(allocator->InitializeSampleAllocatorEx(2, 6, nullptr, input.get()));
+        } else {
+            check_hresult(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outputType, &list.data, &list.count));
+        }
         for (UINT32 index = 0; index < list.count; ++index) {
             auto* candidate = list.data[index];
             try {
@@ -106,6 +137,10 @@ struct HdrEncoder::State {
                 attributes->GetUINT32(MF_TRANSFORM_ASYNC, &asynchronous);
                 if (asynchronous) check_hresult(attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE));
                 attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+                if (manager) {
+                    check_hresult(encoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                        reinterpret_cast<ULONG_PTR>(manager.get())));
+                }
                 auto tuning = encoder.try_as<ICodecAPI>();
                 setFlag(tuning.get(), CODECAPI_AVLowLatencyMode);
                 setNumber(tuning.get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
@@ -130,6 +165,18 @@ struct HdrEncoder::State {
     ~State() {
         transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         activation->ShutdownObject();
+    }
+
+    bool send(IMFSample* sample, int64_t timestampUs, bool requestKeyframe) {
+        check_hresult(sample->SetSampleTime(timestampUs * 10));
+        check_hresult(sample->SetSampleDuration(10000000LL / fps));
+        if (requestKeyframe) setFlag(codec.get(), CODECAPI_AVEncVideoForceKeyFrame);
+        const auto result = transform->ProcessInput(0, sample, 0);
+        if (result == MF_E_NOTACCEPTING && !events) return false;
+        check_hresult(result);
+        if (events) --inputCredits;
+        ++submitted;
+        return true;
     }
 
     void pollEvents() {
@@ -157,6 +204,10 @@ HdrEncoder::HdrEncoder(unsigned width, unsigned height, unsigned fps, unsigned b
     }
     state_ = std::make_unique<State>(width, height, fps, bitrate);
 }
+
+HdrEncoder::HdrEncoder(ID3D11Device* device, unsigned sourceWidth, unsigned sourceHeight,
+                       unsigned width, unsigned height, unsigned fps, unsigned bitrate, bool hdr)
+    : state_(std::make_unique<State>(width, height, fps, bitrate, device, sourceWidth, sourceHeight, hdr)) {}
 
 HdrEncoder::~HdrEncoder() = default;
 
@@ -191,15 +242,28 @@ bool HdrEncoder::submit(const std::vector<uint8_t>& pixels, int64_t timestampUs,
     com_ptr<IMFSample> sample;
     check_hresult(MFCreateSample(sample.put()));
     check_hresult(sample->AddBuffer(buffer.get()));
-    check_hresult(sample->SetSampleTime(timestampUs * 10));
-    check_hresult(sample->SetSampleDuration(10000000LL / state.fps));
-    if (requestKeyframe) setFlag(state.codec.get(), CODECAPI_AVEncVideoForceKeyFrame);
-    const auto result = state.transform->ProcessInput(0, sample.get(), 0);
-    if (result == MF_E_NOTACCEPTING && !state.events) return false;
-    check_hresult(result);
-    if (state.events) --state.inputCredits;
-    ++state.submitted;
-    return true;
+    return state.send(sample.get(), timestampUs, requestKeyframe);
+}
+
+bool HdrEncoder::submitTexture(ID3D11DeviceContext* context, ID3D11Texture2D* source,
+                               int64_t timestampUs, bool requestKeyframe) {
+    auto& state = *state_;
+    if (source) state.planes.convert(context, source);
+    state.pollEvents();
+    if (state.submitted >= 4 || (state.events && !state.inputCredits)) return false;
+    com_ptr<IMFSample> sample;
+    const auto available = state.allocator->AllocateSample(sample.put());
+    if (available == MF_E_SAMPLEALLOCATOR_EMPTY) return false;
+    check_hresult(available);
+    com_ptr<IMFMediaBuffer> buffer;
+    check_hresult(sample->GetBufferByIndex(0, buffer.put()));
+    auto dxgi = buffer.as<IMFDXGIBuffer>();
+    com_ptr<ID3D11Texture2D> surface;
+    UINT subresource = 0;
+    check_hresult(dxgi->GetResource(__uuidof(ID3D11Texture2D), surface.put_void()));
+    check_hresult(dxgi->GetSubresourceIndex(&subresource));
+    context->CopySubresourceRegion(surface.get(), subresource, 0, 0, 0, state.planes.texture(), 0, nullptr);
+    return state.send(sample.get(), timestampUs, requestKeyframe);
 }
 
 HdrAccessUnit HdrEncoder::read() {

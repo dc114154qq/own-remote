@@ -4,13 +4,17 @@
 
 HDR 显示器使用 FP16 采集。转换在 GPU 中按该屏的 Windows SDR 白位归一化，再以带明确色彩标记的限幅 I420 交给编码器。普通 SDR 显示器继续共享 BGRA8 纹理。更改屏幕的 HDR 模式或 SDR 内容亮度后，重新发起连接可刷新采集配置。
 
-开启 Windows HDR 的目标显示器可将 FP16 scRGB 转换为限幅 BT.2020/PQ 的 10 位画面。Android 请求 HDR 时，`uu-hdr-media` 通过已授权的远控通道完成视频协商，使用 `--hdr-hevc <bps> --hdr-height <720|1080|1440|2160>` 启动采集并由 Windows Media Foundation 硬件编码器输出 HEVC Main 10。分辨率由画质设置、源尺寸和手机解码能力共同限制，视频保持源比例，经 WebRTC SRTP 发送。1080p 及以下使用 Main Tier Level 4.1，较高分辨率用 Main Tier Level 5.1，码率受对应级别限制。手机呈现 HDR 后，SDR 视频保持待命供回退。防窥遮罩由 Windows 排除于屏幕采集。
+开启 Windows HDR 的目标显示器可将 FP16 scRGB 转换为限幅 BT.2020/PQ 的 10 位画面。Android 请求 HDR 时，`uu-hdr-media` 通过已授权的远控通道完成视频协商，使用 `--hdr-hevc <bps> --hdr-height <720|1080|1440|2160>` 启动采集。支持 NVENC 的设备优先将 D3D11 的 P010 纹理送入 HEVC Main 10 编码器，初始化失败时尝试 Windows Media Foundation 硬件编码器。分辨率由画质设置、源尺寸和手机解码能力共同限制，视频保持源比例，经 WebRTC SRTP 发送。HEVC 会话声明 Main Tier Level 5.2，支持在同一连接内更新帧率。手机呈现 HDR 后，SDR 视频保持待命供回退。防窥遮罩由 Windows 排除于屏幕采集。
+
+Windows 和 Android 控制端在 SDR 下关闭 4:4:4 时，自动画质及 720p 至 2160p 各档均可使用原生 H.264 High。自动帧率默认 60，手动可选 30、60、90、120、144。控制端按接收能力限制目标尺寸。H.264 超过 60 帧、HEVC 超过 120 帧时，分辨率上限为 1440p。实际帧率取决于显示器刷新率、画面变化、网络及编解码性能。Windows 被控端通过 `--sdr-h264` 将 D3D11 的 NV12 纹理送入 NVENC。NVENC 初始化失败时，按采集适配器的 LUID 选择支持 D3D11 的 Media Foundation 硬件编码器。主视频先显示，控制端收到可解码的原生画面并验证直连后再切换。主机缺少可用的原生硬件编码器 或第二条视频链路失败时，使用主 WebRTC 画面。Android 需要 Android 10 及以上、硬件 H.264 High 解码及并发解码能力。
+
+`--wait-start` 只准备设备、纹理及编码器。收到 `start` 才采集。`prepare <x> <y>` 提前准备目标屏幕对象。`encode <x> <y> <height> <fps> <bps> <revision>` 提交切屏或画质调整，在 NVENC 尺寸范围内复用编码会话。每次提交会更新帧标识，发送端丢弃旧画面。自动码率按 RTCP 丢包反馈逐步调节。超出编码器尺寸范围时会重新创建编码器并保留已授权连接的 RTP 时间线。
 
 开发模式 `--hdr-readback` 输出 I420P10。`ready.width/height` 是源尺寸，`ready.hdrWidth/hdrHeight` 是帧尺寸。读完每帧的 `hdrWidth × hdrHeight × 3` 字节后发送 `ack 0 <sequence>`。`--hdr-hevc` 模式每帧的 JSON 头含 `bytes`，后接对应长度的 Annex B 码流，沿用同一个帧确认命令。
 
 ## 构建
 
-需要 CMake 3.20 或更新版本、Visual Studio 2022 的 MSVC x64 工具链，以及含 C++/WinRT 的 Windows SDK 10.0.26100.0。从项目根目录运行以下命令。
+需要 CMake 3.20 或更新版本、Visual Studio 2022 的 MSVC x64 工具链，以及含 C++/WinRT 的 Windows SDK 10.0.26100.0。首次配置会下载并校验 nv-codec-headers n12.2.72.0 的 nvEncodeAPI.h。离线构建可将对应头文件预先放进 windows/build/native-capture 目录。运行时使用显卡驱动提供的 nvEncodeAPI64.dll。从项目根目录运行以下命令。
 
 ```powershell
 cmake -S windows/native-capture -B windows/build/native-capture -G "Visual Studio 17 2022" -A x64

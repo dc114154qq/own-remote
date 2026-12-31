@@ -43,3 +43,34 @@ test('update download follows approved HTTPS redirects and checks the actual byt
   await assert.rejects(downloadRelease(offer, path.join(directory, 'wrong-origin.zip'),
     async () => Response.redirect('https://example.com/fixture')), /下载地址无效/);
 });
+
+test('portable updates keep the original executable path and restore it on launch failure', async t => {
+  const fs = require('node:fs/promises');
+  const { replacePortable } = require('../app/portable-update');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'portable update '));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  async function fixture(folder, version) {
+    await fs.mkdir(path.join(folder, 'resources/app/app'), { recursive: true });
+    await fs.writeFile(path.join(folder, 'Own Remote.exe'), version);
+    await fs.writeFile(path.join(folder, 'resources/app/app/main.js'), version);
+    await fs.writeFile(path.join(folder, 'resources/app/package.json'),
+      JSON.stringify({ name: 'own-remote-windows', main: 'app/main.js', version }));
+  }
+  await fixture(root, '1.0.13');
+  await fs.writeFile(path.join(root, 'custom.txt'), 'keep');
+  for (const fail of [true, false]) {
+    const next = path.join(await mkdtemp(path.join(root, '.own-update-')), 'package');
+    await fixture(next, '1.0.14');
+    await fs.writeFile(path.join(next, 'new.dll'), 'new');
+    const result = replacePortable(root, next, '1.0.14', async () => {
+      if (fail) throw Error('failed launch');
+    });
+    if (fail) await assert.rejects(result, /failed launch/);
+    else await result;
+    for (const file of ['Own Remote.exe', 'resources/app/app/main.js']) {
+      assert.equal(await readFile(path.join(root, file), 'utf8'), fail ? '1.0.13' : '1.0.14');
+    }
+    assert.equal(await readFile(path.join(root, 'custom.txt'), 'utf8'), 'keep');
+    if (fail) await assert.rejects(fs.stat(path.join(root, 'new.dll')), { code: 'ENOENT' });
+  }
+});

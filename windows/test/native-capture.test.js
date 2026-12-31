@@ -8,7 +8,7 @@ const { PassThrough } = require('node:stream');
 const { setImmediate } = require('node:timers/promises');
 const test = require('node:test');
 const vm = require('node:vm');
-const { encodeRgbaPng, frameTexture, nativeCursor, nativeCursorBitmap, openNativeCapture } = require('../app/native-capture');
+const { encodeRgbaPng, frameTexture, nativeCursor, nativeCursorBitmap, openNativeCapture, prepareNativeDesktop } = require('../app/native-capture');
 const { sameScreenMode } = require('../app/screen-modes');
 
 const size = { width: 1920, height: 1080 };
@@ -98,10 +98,46 @@ test('startup capture discards stale screens and applies saved scaling before at
   }
 });
 
+test('startup capture overlaps remote SDP and releases unclaimed tracks if negotiation fails', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
+  const body = source.slice(source.indexOf('async function startHost('), source.indexOf('const events = {'));
+  for (const outcome of ['rejected', 'closed', 'locked', 'secure']) {
+    const steps = [];
+    let complete;
+    const pending = new Promise((resolve) => { complete = resolve; });
+    const call = { rtc: { async setRemoteDescription() {
+      steps.push('sdp');
+      await pending;
+      if (outcome === 'rejected' || outcome === 'secure') throw Error('invalid offer');
+    } } };
+    const sandbox = {
+      current: call, createCall: () => call, clearDeviceShortcut() {}, noteDescriptionCandidates() {},
+      startupVideoQuality() {}, preferredEncoderProfiles: () => [],
+      async flushIncoming() {}, notice() {}, errorMessage: (error) => error.message,
+      api: { async close() { steps.push('close'); } },
+      async acquireCapture() {
+        steps.push('capture');
+        return { getTracks: () => [{ stop() { steps.push('stop'); } }] };
+      }
+    };
+    const start = vm.runInNewContext(body + '\nstartHost', sandbox);
+    const finished = start({ secureDesktop: outcome === 'secure' });
+    assert.deepEqual(steps, outcome === 'secure' ? ['sdp'] : ['sdp', 'capture']);
+    if (outcome === 'closed') sandbox.current = null;
+    if (outcome === 'locked') call.desktopRevision++;
+    complete();
+    await finished;
+    await setImmediate();
+    assert.equal(steps.includes('close'), outcome !== 'closed');
+    assert.equal(steps.filter((step) => step === 'stop').length, outcome === 'secure' ? 0 : 1);
+  }
+});
+
 test('the signed answer reserves media streams before capture and native upgrade waits for UDP', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
   const functions = source.slice(source.indexOf('function syncHostCursor('), source.indexOf('async function restoreHostVideo(')) +
     source.slice(source.indexOf('async function openHostNativeCapture('), source.indexOf('async function applyHostScreenMode(')) +
+    source.slice(source.indexOf('const h264EncodingResults ='), source.indexOf('async function setHostEncoding(')) +
     source.slice(source.indexOf('function createLockedMedia('), source.indexOf('const events = {'));
   for (const outcome of ['silent', 'audio', 'failed', 'obsolete-display']) {
     const audioRequested = outcome !== 'silent';
@@ -334,6 +370,50 @@ function fixture(maxFps, readbackOnHdr = false) {
   return { child, commands, imports, send, cursors, worker, emit, args,
     failures: () => failures, revoke: () => { allowed = false; } };
 }
+
+test('prepared desktop cannot emit frames before activation and only matches its original monitor', async () => {
+  for (const outcome of ['cancel', 'wrong-display', 'early-output', 'activate', 'dxgi']) {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough()
+    });
+    const commands = [];
+    child.stdin.on('data', line => commands.push(line.toString()));
+    const bounds = { x: -1920, y: 0, ...size };
+    const pending = prepareNativeDesktop('capture.exe', bounds, (_binary, args) => {
+      assert.deepEqual(args.slice(-2), ['--readback-on-hdr', '--wait-start']);
+      return child;
+    });
+    assert.equal(pending.ready(), false);
+    child.stdout.write('{"type":');
+    child.stdout.write('"prepared"}\n');
+    assert.equal(pending.ready(), true);
+    assert.deepEqual(commands, []);
+    if (outcome === 'cancel') pending.stop();
+    if (outcome === 'early-output') child.stdout.write(JSON.stringify(packet) + '\n');
+    const prepared = pending.take(outcome === 'wrong-display' ? { ...bounds, x: 0 } : bounds);
+    const preferDxgi = outcome === 'dxgi';
+    if (!preferDxgi && outcome !== 'activate') {
+      assert.equal(prepared, null);
+      assert.deepEqual(commands, ['stop\n']);
+      continue;
+    }
+    assert.equal(prepared, child);
+    const worker = openNativeCapture({ prepared, preferDxgi, bounds, target: {}, readbackOnHdr: true, maxFps: 30,
+      available: () => true, readbackFrame() {}, failed: () => assert.fail('unexpected capture failure') });
+    assert.deepEqual(commands, [preferDxgi ? 'fps 30\nstart-dxgi\n' : 'fps 30\nstart\n']);
+    child.stdout.write(JSON.stringify({ ...ready, dxgi: preferDxgi }) + '\n');
+    assert.equal(await worker.configured, true);
+    assert.equal(!!worker.displayColor().dxgi, preferDxgi);
+    worker.useWindowCapture();
+    if (preferDxgi) {
+      assert.equal(commands.at(-1), 'use-wgc\n');
+      child.stdout.write('{"type":"wgc-active"}\n');
+      assert.equal(worker.displayColor().dxgi, undefined);
+    } else assert.equal(commands.length, 1);
+    worker.stop();
+    assert.equal(pending.take(bounds), null);
+  }
+});
 
 test('HDR detection keeps the zero-copy texture path for SDR monitors', async () => {
   const f = fixture(60, true);

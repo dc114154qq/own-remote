@@ -3,7 +3,8 @@
 const { createHash } = require('node:crypto');
 const { createWriteStream, promises: fs } = require('node:fs');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
+const { inspect, prepareCopies, cleanupUpdate, stagePrefix } = require('./portable-update');
 const { promisify } = require('node:util');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
@@ -95,7 +96,7 @@ async function downloadRelease(offer, filename, request = fetch) {
 
 async function stagePortableRelease(parent, offer) {
   await fs.mkdir(parent, { recursive: true });
-  const staging = await fs.mkdtemp(path.join(parent, 'version-'));
+  const staging = await fs.mkdtemp(path.join(parent, stagePrefix));
   const zip = path.join(staging, offer.name);
   try {
     await downloadRelease(offer, zip);
@@ -124,4 +125,46 @@ async function stagePortableRelease(parent, offer) {
   }
 }
 
-module.exports = { checkRelease, releaseOffer, downloadRelease, stagePortableRelease };
+async function installPortableRelease(root, offer, beforeQuit) {
+  const executable = await stagePortableRelease(root, offer);
+  const incoming = path.dirname(executable);
+  const staging = path.dirname(incoming);
+  let worker;
+  try {
+    const { previous } = await inspect(root, incoming, offer.version);
+    await prepareCopies(incoming);
+    // The downloaded runtime keeps the current program and all its DLLs unlocked.
+    worker = spawn(executable, [path.join(__dirname, 'portable-update.js'), offer.version,
+      previous, String(process.pid)], {
+      cwd: staging, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+    });
+    await new Promise((resolve, reject) => {
+      const failed = () => {
+        clearTimeout(timer);
+        reject(Error('更新助手启动失败，请检查安装目录权限。'));
+      };
+      const timer = setTimeout(failed, 15000);
+      worker.once('error', failed);
+      worker.once('exit', failed);
+      worker.stdout.setEncoding('utf8');
+      let message = '';
+      worker.stdout.on('data', chunk => {
+        message += chunk;
+        if (message.includes('ready\n')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    beforeQuit();
+    worker.stdout.destroy();
+    worker.unref();
+  } catch (error) {
+    worker?.kill();
+    await fs.rm(staging, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 }).catch(() => {});
+    throw error;
+  }
+}
+
+module.exports = { checkRelease, releaseOffer, downloadRelease, installPortableRelease, cleanupUpdate };

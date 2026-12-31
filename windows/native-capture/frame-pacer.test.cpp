@@ -26,6 +26,14 @@ int main() {
         !keepsCadence(120, 90) || !keepsCadence(165, 120) || !keepsCadence(240, 144) ||
         !keepsCadence(60, 60) || !keepsCadence(50, 120)) return 1;
 
+    FramePacer jitter;
+    jitter.published(0, 144);
+    jitter.published(15000, 144);
+    if (!jitter.due(20000, 144)) return 7;
+    jitter.published(20000, 144);
+    jitter.published(100000, 144);
+    if (jitter.due(101000, 144)) return 8;
+
     FramePacer pacer;
     if (!pacer.due(1'000'000, 30)) return 2;
     pacer.published(1'000'000, 30);

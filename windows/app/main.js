@@ -9,6 +9,7 @@ const { createInterface } = require('node:readline');
 const { pathToFileURL } = require('node:url');
 const WebSocket = require('ws');
 const { FileTransfer } = require('./file-transfer');
+const { encoderCache } = require('./encoder-cache');
 const { validateKeyboardMap } = require('./keyboard-map');
 const { createClipboardImages } = require('./clipboard-image');
 const { isFileOnly, isTcpOnly, isDataOnly, sessionPermissions, hasFileOnlySdp } = require('./session-permissions');
@@ -17,7 +18,7 @@ const { admitIceRestart } = require('./ice-restart');
 const { acceptsSeparateAudio, hasSeparateAudio, receivesAudio, validateAudioMode, matchesAudioOffer, confirmedSeparateAudio } = require('./media-streams');
 const { isTrackpadDelta, TRACKPAD_HISTORY_MAX } = require('./motion-input');
 const { stunServers, requestOptions, postEnrollment, checkSignalHealth } = require('./network');
-const { checkRelease, stagePortableRelease } = require('./app-update');
+const { checkRelease, installPortableRelease, cleanupUpdate } = require('./app-update');
 const { readProxy, publicProxy, resolveSignalProxy } = require('./signaling-proxy');
 const { getHostMacs, normalizeMac, sendMagicPacket, diagnoseWol } = require('./wol');
 const { canonicalPeer, parseShortcutArguments, shortcutArgument, shortcutFilename, writeDeviceShortcut } = require('./device-shortcut');
@@ -25,8 +26,8 @@ const { HOST_APPS_LIMIT, isHostAppId, isExecutablePath, appLabel, hostApplicatio
   newHostApplication, prepareApplication } = require('./host-apps');
 const { openDisplayModeGuardian, isDisplayModeSize, screenModeCatalog } = require('./display-modes');
 const { validMiniOpacity, enterMiniWindow, restoreMiniWindow } = require('./mini-window');
-const { verifiedQuality, startupVideoQuality, confirmedStartupQuality, verifiedHdrRequest, videoQualityChoice, updateVideoQualityChoice,
-  maxCustomBitrateKbps, customBitrateCapability, verifiedQualityPreference, hdrStreamSettings } = require('./video-quality');
+const { verifiedQuality, autoQuality, startupVideoQuality, confirmedStartupQuality, verifiedHdrRequest, videoQualityChoice, updateVideoQualityChoice,
+  maxCustomBitrateKbps, customBitrateCapability, verifiedQualityPreference, hdrFrameSize, hdrStreamSettings } = require('./video-quality');
 const { readLocalShortcuts, validateLocalShortcuts } = require('./local-shortcuts');
 const { createClientLock } = require('./client-lock');
 const { readRemoteFolderConfig, publicRemoteFolderConfig, verifyRemoteFolder, createRemoteFolderBrowser } = require('./remote-folder-storage');
@@ -38,8 +39,8 @@ const { createTcpMapSession, createTcpMapping, readTcpMappings, tcpMappingId } =
 const { validVirtualMonitorSpec, canAddVirtualMonitor, probeVirtualDisplayDriver, openVirtualDisplayGuardian } = require('./virtual-display');
 const { probeGamepadDriver, parseGamepadFrame, isNewGamepadSequence, openGamepadGuardian } = require('./gamepad');
 const { probeDiskMount, createDiskMountSession } = require('./disk-mount');
-const { openNativeCapture } = require('./native-capture');
-const { startHdrMedia } = require('./hdr-media');
+const { openNativeCapture, prepareNativeDesktop } = require('./native-capture');
+const { startHdrMedia, prepareHdrMedia } = require('./hdr-media');
 const { mergeWebRtcFieldTrials } = require('./webrtc-field-trials');
 
 protocol.registerSchemesAsPrivileged([{ scheme: remoteMediaScheme, privileges: { standard: true, secure: true, stream: true } }]);
@@ -120,6 +121,8 @@ let clipboardWatcher;
 let lastObservedClipboard = '';
 let pendingDeviceShortcut = deviceShortcutsSupported ? parseShortcutArguments(process.argv.slice(1)) : null;
 const seenOffers = new Map();
+// Login has no desktop permissions and never occupies the active session slot.
+const deviceLogins = new Map();
 const clientLock = createClientLock({
   read: () => profile?.clientLock,
   save(value) {
@@ -523,6 +526,8 @@ function canShareScreen(session = active, maintainCapture = false) {
 }
 
 function stopSessionCapture(session, failed = false) {
+  session.preparedCapture?.stop();
+  session.preparedCapture = undefined;
   const capture = session.nativeCapture;
   if (!capture) return;
   session.nativeCapture = undefined;
@@ -533,7 +538,98 @@ function stopSessionCapture(session, failed = false) {
   }
 }
 
+function nativeAvcQuality(quality) {
+  return !!quality && !quality.hdr && !quality.chroma444 &&
+    [0, 720, 1080, 1440, 2160].includes(quality.height) && [0, 30, 60, 90, 120, 144].includes(quality.fps);
+}
+
+function hdrSource(monitor, quality, maxHeight) {
+  const [left, top, width, height] = physicalDisplayBounds(monitor);
+  return { x: left + Math.floor(width / 2), y: top + Math.floor(height / 2),
+    ...(!quality.hdr ? { avc: true } : {}),
+    ...(!quality.bitrateKbps && !quality.preset ? { adaptive: true } : {}),
+    ...(!quality.height ? { autoSize: true } : {}),
+    ...hdrStreamSettings(quality, width, height, maxHeight) };
+}
+
+function switchSessionHdrMedia(session, target, display, quality = session.hdrMedia?.quality, maxHeight = session.hdrMedia?.maxHeight) {
+  const media = session.hdrMedia;
+  if (!media) return false;
+  if (!media.preparing && media.display === session.screen && session.established && !session.secureDesktop &&
+      !session.restartPending && !clientLocked() && media.relay === (session.usingRelay === true) &&
+      media.worker?.switchSource(hdrSource(target, quality, maxHeight))) {
+    media.display = display;
+    media.quality = quality;
+    media.maxHeight = maxHeight;
+    return true;
+  }
+  stopSessionHdrMedia(session, true);
+  return false;
+}
+
+function hdrMediaBinary() {
+  return app.isPackaged ? path.join(process.resourcesPath, 'uu-hdr-media.exe') :
+    path.join(__dirname, '..', 'build', 'native-capture', 'Release', 'uu-hdr-media.exe');
+}
+
+function openSessionHdrMedia(session, request, quality, maxHeight, relay, preparing = false, lan = false) {
+  const { id } = session;
+  const monitor = findDisplay(session.screen);
+  if (!monitor) return false;
+  const servers = relay ? session.relayServer && [session.relayServer] :
+    stunServers(profile.origin).map((url) => ({ urls: [url] }));
+  if (!servers) return false;
+  const binary = hdrMediaBinary();
+  if (!fs.existsSync(binary)) return false;
+  const media = { request, display: session.screen, quality, maxHeight, relay, preparing };
+  session.hdrMedia = media;
+  try {
+    const configuration = { servers, relay, lan, ...hdrSource(monitor, quality, maxHeight) };
+    const [, , width, height] = physicalDisplayBounds(monitor);
+    const dimensions = hdrFrameSize(width, height, configuration.height);
+    const options = {
+      binary, configuration,
+      offer: (sdp) => {
+        if (session.hdrMedia !== media) return;
+        if (!canShareScreen(session) || media.display !== session.screen ||
+            session.secureDesktop || session.restartPending) {
+          stopSessionHdrMedia(session);
+          return;
+        }
+        const offer = { id, request, sdp, ...dimensions };
+        if (media.preparing) media.pendingOffer = offer;
+        else announce('hdr-media-offer', offer);
+      },
+      connected: () => {
+        if (session.hdrMedia !== media || !canShareScreen(session) || !session.established || session.secureDesktop ||
+            session.restartPending || clientLocked() || privacyScreen || media.display !== session.screen) return;
+        const displays = screen.getAllDisplays();
+        const alternate = displays.length === 2 && displays.find(item => String(item.id) !== session.screen);
+        if (alternate) media.worker?.prepareSource?.(hdrSource(alternate, media.quality, media.maxHeight));
+      },
+      suspended: () => {
+        if (session.hdrMedia === media && media.display === session.screen) {
+          announce('hdr-media-sdr', { id, request, display: media.display });
+        }
+      },
+      ended: () => {
+        if (session.hdrMedia !== media) return;
+        stopSessionHdrMedia(session);
+        if (!media.preparing) announce('hdr-media-ended', { id, request });
+      }
+    };
+    media.worker = session.preparedHdr?.take(options) ?? startHdrMedia(options);
+    session.preparedHdr = undefined;
+    return true;
+  } catch {
+    stopSessionHdrMedia(session);
+    return false;
+  }
+}
+
 function stopSessionHdrMedia(session, report = false) {
+  session?.preparedHdr?.stop();
+  if (session) session.preparedHdr = undefined;
   const media = session?.hdrMedia;
   if (!media) return;
   session.hdrMedia = undefined;
@@ -1099,6 +1195,7 @@ async function enableStandardPrivacy(session) {
     }
     if (privacyCurtainClosing) await privacyCurtainClosing;
     if (privacyScreen !== owner || !canShareScreen(session)) return null;
+    session.nativeCapture?.worker?.useWindowCapture?.();
     const curtain = openPrivacyCurtain();
     owner.curtain = curtain;
     void curtain.closed.then(() => {
@@ -1378,6 +1475,7 @@ function sameMainFrame(event) {
 function publishClientLockState() {
   const state = clientLock.status();
   if (state.locked) {
+    clearDeviceLogins();
     if (active) closeTcpMapping(active, true);
     if (active) closeDiskMount(active, true);
     stopHostGamepad();
@@ -1842,6 +1940,7 @@ function closeSession(message = '连接已断开。', notifyPeer = false, preser
   stopClipboardWatcher();
   if (!active) return;
   const session = active;
+  if (session.loginId) endDeviceLogin(session.loginId);
   stopSessionHdrMedia(session);
   stopSessionCapture(session);
   if (!activeFileSession || activeFileSession.role !== 'host') closeHostDropWindow();
@@ -1949,6 +2048,7 @@ function remoteAuthorizationEnded(peer, fileOnly) {
 }
 
 function handleServerSessionEnd(id, reason) {
+  if (deviceLogins.has(id)) return endDeviceLogin(id, false);
   const session = findSession(id);
   if (!session) return;
   if (reason === 'windows-desktop-ready' && session === active && session.role === 'controller' &&
@@ -2012,7 +2112,10 @@ function openController(peer, pin, permissions, audioMode, recoverFrom, quickVie
     wantsRelayFallback: !dataOnly && profile.relayFallbackEnabled === true,
     authenticated: false, localCandidates: [], recoverFrom, quickView };
   if (fileOnly) activeFileSession = created;
-  else active = created;
+  else {
+    clearDeviceLogins();
+    active = created;
+  }
   return created;
 }
 
@@ -2141,6 +2244,80 @@ function pointOutsideBounds(point, bounds) {
       point.y < bounds.y || point.y >= bounds.y + bounds.height));
 }
 
+function nativeCaptureBinary() {
+  return app.isPackaged ? path.join(process.resourcesPath, 'uu-native-capture.exe') :
+    path.join(__dirname, '..', 'build', 'native-capture', 'Release', 'uu-native-capture.exe');
+}
+
+function prepareLoginCapture(login) {
+  if (process.env.UU_QA_DIR || !sharedTexture?.importSharedTexture || !prepareNativeDesktop ||
+      [...deviceLogins.values()].some(other => other.capture)) return;
+  const preferred = profile.trustedControllers[login.peer]?.preferredDisplay;
+  const display = preferred && findDisplay(preferred) ? preferred : selectedDisplay;
+  const monitor = findDisplay(display);
+  const binary = nativeCaptureBinary();
+  if (!monitor || !fs.existsSync(binary)) return;
+  const [x, y, width, height] = physicalDisplayBounds(monitor);
+  try {
+    login.capture = prepareNativeDesktop(binary, { x, y, width, height });
+    login.display = display;
+    if ((login.quality?.hdr || (login.avc && (!login.quality?.height || login.quality.height >= login.maxHeight))) &&
+        [720, 1080, 1440, 2160].includes(login.maxHeight) && fs.existsSync(hdrMediaBinary())) {
+      const servers = stunServers(profile.origin).map(url => ({ urls: [url] }));
+      login.hdr = prepareHdrMedia(hdrMediaBinary(), { servers, relay: false,
+        ...hdrSource(monitor, login.quality, login.maxHeight) });
+    }
+  } catch { /* A cold desktop capture is still available on activation. */ }
+}
+
+function endDeviceLogin(id, notify = true, promoted = false) {
+  const login = deviceLogins.get(id);
+  if (!login) return;
+  clearTimeout(login.timer);
+  login.capture?.stop();
+  login.hdr?.stop();
+  deviceLogins.delete(id);
+  if (!promoted) announce('login-ended', { id });
+  if (notify && ready) forward(login, 'close', {});
+}
+
+function clearDeviceLogins(peer) {
+  for (const login of deviceLogins.values()) {
+    if (!peer || login.peer === peer) endDeviceLogin(login.id);
+  }
+}
+
+function canLogin(peer) {
+  return ready && allowHosting && !hostingPaused && !windowsSessionLocked && !clientLocked() &&
+    !clientLockPrompt && !active && selectedDisplay && profile.trustedControllers[peer]?.permissions.includes('view');
+}
+
+function prepareDeviceLogin(peer, id, payload, now) {
+  if (!canLogin(peer) || !hasFileOnlySdp(payload.sdp) || !Array.isArray(payload.permissions) || payload.permissions.length ||
+      payload.proof !== undefined || payload.restart || payload.recoverFrom !== undefined ||
+      deviceLogins.size >= 4 || payload.sdp.length > 16384) {
+    forward({ peer, id }, 'close', {});
+    return;
+  }
+  const fingerprint = fingerprints(payload.sdp, true);
+  if (fingerprint.includes(',')) return;
+  const previous = [...deviceLogins.values()].find((entry) => entry.peer === peer);
+  if (previous && now - previous.created < 2000) {
+    forward({ peer, id }, 'close', {});
+    return;
+  }
+  if (previous) endDeviceLogin(previous.id);
+  seenOffers.set(id, now + PAPERTRAIL_MS);
+  const login = { peer, id, fingerprint, created: now,
+    quality: payload.prepareAvc === true ? verifiedQuality(payload.prepareHdr) : startupVideoQuality(payload.prepareHdr, { allowHdr: true }), maxHeight: payload.maxHeight,
+    avc: payload.prepareAvc === true && nativeAvcQuality(payload.prepareHdr),
+    challenge: randomBytes(16).toString('base64url'),
+    timer: setTimeout(() => endDeviceLogin(id), 60000) };
+  login.timer.unref();
+  deviceLogins.set(id, login);
+  announce('login-offer', { id, sdp: partitionDescription(payload.sdp, false, true).sdp });
+}
+
 async function permitHost(from, message, payload) {
   const issuedAt = payload.issuedAt;
   const now = Date.now();
@@ -2154,6 +2331,7 @@ async function permitHost(from, message, payload) {
     return;
   }
 
+  if (payload.deviceLogin === true) return prepareDeviceLogin(from, message.session, payload, now);
   const controller = profile.trustedControllers[from];
   const permissions = sessionPermissions(payload.permissions);
   const fileOnly = isFileOnly(permissions);
@@ -2194,6 +2372,15 @@ async function permitHost(from, message, payload) {
     return;
   }
 
+  if (payload.loginId !== undefined) {
+    const login = deviceLogins.get(payload.loginId);
+    if (!login || login.peer !== from || !login.confirmed || login.challenge !== payload.loginChallenge ||
+        login.fingerprint !== offerFingerprint || dataOnly || hasPin || recovering || !canLogin(from) ||
+        now - login.created >= 60000) {
+      forward({ peer: from, id: message.session }, 'close', { reason: 'login-expired' });
+      return;
+    }
+  }
   if (!fileOnly) {
     hostRecovery = undefined;
     clearControllerRecovery('正在处理新的远程连接。');
@@ -2224,6 +2411,11 @@ async function permitHost(from, message, payload) {
     restartAdmissions: [],
     incoming: []
   };
+  if (payload.loginId !== undefined) {
+    const login = deviceLogins.get(payload.loginId);
+    login.activating = session;
+    session.loginId = login.id;
+  }
   seenOffers.set(session.id, now + PAPERTRAIL_MS);
   if (fileOnly) activeFileSession = session;
   else active = session;
@@ -2310,6 +2502,28 @@ async function permitHost(from, message, payload) {
   }
   session.authorized = true;
   if (!dataOnly && (!await applyDefaultPrivacy(session) || active !== session)) return;
+  if (payload.loginId !== undefined) {
+    const login = deviceLogins.get(payload.loginId);
+    if (login?.activating !== session || !canShareScreen(session) ||
+        session.secureDesktop || clientLocked() || !profile.trustedControllers[from]?.permissions.includes('view')) {
+      closeSession('预连接已失效。', true, false, false, 'login-expired');
+      return;
+    }
+    if (session.cursorOffer && login.display === session.screen && login.capture?.ready()) {
+      session.preparedCapture = login.capture;
+      login.capture = undefined;
+    }
+    const requested = payload.initialQuality ?? autoQuality;
+    const matchAvc = login.avc && nativeAvcQuality(requested) &&
+      (!requested.height || requested.height >= login.maxHeight);
+    if (login.hdr && login.display === session.screen && (matchAvc || (payload.initialQuality?.hdr === true &&
+        verifiedHdrRequest(payload.initialHdr)?.maxHeight === login.maxHeight))) {
+      session.preparedHdr = login.hdr;
+      login.hdr = undefined;
+    }
+    endDeviceLogin(login.id, true, true);
+  }
+  if (!dataOnly) clearDeviceLogins();
   win.webContents.setBackgroundThrottling(false);
   startClipboardWatcher(session);
   if (!win.isFocused()) win.flashFrame(true);
@@ -2327,10 +2541,15 @@ async function permitHost(from, message, payload) {
     ? startupVideoQuality(payload.initialQuality, { allowHdr: Boolean(initialHdr) }) : undefined;
   session.initialQuality = initialQuality;
   session.initialHdr = initialQuality?.hdr ? initialHdr : undefined;
+  // Overlap local encoder and ICE setup with the initial desktop capture. The
+  // offer stays here until the signed answer confirms this exact HDR request.
+  if (session.initialHdr && canShareScreen(session) && !clientLocked() && !process.env.UU_QA_DIR) {
+    openSessionHdrMedia(session, initialHdr.request, initialQuality, initialHdr.maxHeight, false, true);
+  }
   session.offerAnnounced = true;
   announce('host-offer', { id: session.id, peer: from, sdp, display: session.screen,
     permissions: session.permission, directOnly: true, relayFallback: session.relayFallback, separateAudio, audioRequested, cursorOffer,
-    initialQuality, initialHdr: session.initialHdr,
+    initialQuality, initialHdr: session.initialHdr, loginId: session.loginId, nativePrepared: !!session.preparedCapture,
     // On short signaling paths the encoder can start sooner with a live track in the answer.
     captureBeforeAnswer: signalingRttMs < 100 && payload.fastSignaling === true,
     secureDesktop: session.secureDesktop, privacyActive: privacyScreen?.session === session && privacyScreen.enabled, diagnosticId: diagnosticId(session) });
@@ -2374,6 +2593,16 @@ async function receiveSignal(from, message) {
         ? `代理设备已成功广播远程开机包（${payload.mac || ''}）。`
         : '代理设备拒绝或未能发送唤醒包（请检查其代理授权与局域网状态）。'
     });
+    return;
+  }
+  const login = deviceLogins.get(message.session);
+  if (login) {
+    if (login.peer !== from) return;
+    if (message.kind === 'close') endDeviceLogin(login.id, false);
+    else if (message.kind === 'candidate' && canLogin(from) && payload.candidate?.candidate?.length <= 2048 &&
+        isDirectUdpCandidate(payload.candidate.candidate)) {
+      announce('login-candidate', { id: login.id, candidate: payload.candidate });
+    }
     return;
   }
   const session = findSession(message.session);
@@ -2565,6 +2794,7 @@ async function signalingRoute(preference, origin) {
 
 async function connect() {
   if (!profile.name || stopping) return;
+  clearDeviceLogins();
   const revision = ++signalConnectRevision;
   clearTimeout(reconnect);
   if (ws) {
@@ -2631,6 +2861,7 @@ async function connect() {
       } else if (ready && packet.type === 'session-ended' && typeof packet.session === 'string') {
         handleServerSessionEnd(packet.session, packet.reason);
       } else if (packet.type === 'error') {
+        if (deviceLogins.has(packet.session)) return endDeviceLogin(packet.session, false);
         if (typeof packet.session === 'string' && activeFileSession && packet.session === activeFileSession.id) {
           if (activeFileSession.role === 'controller' && !activeFileSession.authenticated && packet.code === 'offline') {
             closeFileSession('对端设备已离线。');
@@ -2663,6 +2894,7 @@ async function connect() {
     if (connection !== ws) return;
     ws = undefined;
     ready = false;
+    clearDeviceLogins();
     finishCliDeviceQuery(null);
     const message = '信令服务离线，已关闭远程控制。';
     if (recoverableSocketCodes.has(code)) closeAfterSignalingLoss(message, true);
@@ -3532,7 +3764,11 @@ function registerBossShortcut() {
   } catch {}
 }
 
-function bindIpc() {
+function bindIpc(encoder) {
+  handle('remote:encoder-preference', async () => (await encoder)?.preferred());
+  handle('remote:encoder-observation', async ({ profile, hardware } = {}) => {
+    if (active?.role === 'host') (await encoder)?.record(profile, hardware);
+  });
   bindClientLockIpc();
   handleSetting('remote:check-update', async () => {
     if (updating) throw Error('正在下载更新。');
@@ -3549,14 +3785,12 @@ function bindIpc() {
     const offer = availableUpdate;
     updating = true;
     try {
-      const executable = await stagePortableRelease(path.join(app.getPath('userData'), 'versions'), offer);
-      requireUnlockedSettings(lockRevision);
-      if (active || activeFileSession || controllerRecovery || stopping) throw Error('请结束当前远程连接后再更新。');
-      try {
-        if (app.getLoginItemSettings().openAtLogin) app.setLoginItemSettings({ openAtLogin: true, path: executable });
-      } catch {}
-      app.relaunch({ execPath: executable, args: [] });
-      setImmediate(() => app.quit());
+      await installPortableRelease(path.dirname(process.execPath), offer, () => {
+        requireUnlockedSettings(lockRevision);
+        if (active || activeFileSession || controllerRecovery || stopping) throw Error('请结束当前远程连接后再更新。');
+        stopping = true;
+        setImmediate(() => app.quit());
+      });
     } finally {
       updating = false;
     }
@@ -3997,7 +4231,7 @@ function bindIpc() {
     if (!target) throw Error('目标显示器不可用。');
     const previousDisplay = active.screen;
     if (display !== previousDisplay) {
-      stopSessionHdrMedia(active, true);
+      switchSessionHdrMedia(active, target, display);
       closeHostInk(active, true);
       if (active.previewCaptures?.has(display) || active.previewCapture?.display === display ||
           active.previewCaptureGrant?.display === display) {
@@ -4019,7 +4253,7 @@ function bindIpc() {
       try { persistProfile(); } catch {}
     }
     announce('display-change');
-    return { current: active.screen, displays: allDisplaysInfo() };
+    return { current: active.screen, displays: allDisplaysInfo(), hdrRequest: active.hdrMedia?.request };
   });
 
   handle('remote:privacy', ({ id, enabled, remotely } = {}) => {
@@ -4140,6 +4374,7 @@ function bindIpc() {
     if (!enabled || resolvedDisplay !== selectedDisplay) hostRecovery = undefined;
     if (active?.role === 'host' && (!enabled || resolvedDisplay !== selectedDisplay)) closeSession('本机已停止屏幕共享。', true);
     if (activeFileSession?.role === 'host' && !enabled) closeFileSession('本机已停止被控共享。', true);
+    if (!enabled) clearDeviceLogins();
     allowHosting = enabled === true;
     selectedDisplay = allowHosting ? resolvedDisplay : undefined;
     const startupDisplay = allowHosting && restore === true ? resolvedDisplay : null;
@@ -4179,6 +4414,34 @@ function bindIpc() {
 
   handle('remote:turn', (id) => requestTurnIce(findSession(id)));
 
+  handle('remote:login-signal', ({ id, kind, payload } = {}) => {
+    if (kind === 'expired' && active?.id === id && active.loginId && !active.established) {
+      closeSession('预连接已失效。', true, false, false, 'login-expired');
+      return false;
+    }
+    const login = deviceLogins.get(id);
+    if (!login) return false;
+    if (login.activating && kind !== 'close') return false;
+    if (kind === 'close' || !canLogin(login.peer)) {
+      endDeviceLogin(id);
+      return false;
+    }
+    if (kind === 'connected' && login.answered && !login.confirmed) {
+      login.confirmed = true;
+      prepareLoginCapture(login);
+      return true;
+    }
+    if (kind === 'answer' && !login.answered && hasFileOnlySdp(payload?.sdp) &&
+        !fingerprints(payload.sdp, true).includes(',')) {
+      login.answered = forward(login, 'answer', { deviceLogin: true, directOnly: true, issuedAt: Date.now(),
+        challenge: login.challenge, sdp: partitionDescription(payload.sdp, false, true).sdp });
+      return login.answered;
+    }
+    if (kind === 'candidate' && payload?.candidate?.candidate?.length <= 2048 && isDirectUdpCandidate(payload.candidate.candidate)) {
+      return forward(login, kind, { candidate: payload.candidate });
+    }
+    return false;
+  });
   handle('remote:signal', ({ id, kind, payload }) => {
     const session = findSession(id);
     if (!session || id !== session.id || !ready || !kinds.has(kind)) {
@@ -4277,6 +4540,7 @@ function bindIpc() {
           session.separateAudioApplied = separateAudio;
           session.cursorOverlay = cursorOverlay;
           session.initialHdrApproved = initialQualityApplied?.hdr === true;
+          if (!session.initialHdrApproved && session.hdrMedia?.preparing) stopSessionHdrMedia(session);
         }
       }
       return sent && { cursorOverlay, initialQualityApplied: Boolean(initialQualityApplied) };
@@ -4336,15 +4600,25 @@ function bindIpc() {
     const [x, y, width, height] = physicalDisplayBounds(monitor);
     const bounds = { x, y, width, height };
     if (!bounds.width || !bounds.height || bounds.width > 8192 || bounds.height > 8192) return false;
-    const binary = app.isPackaged ? path.join(process.resourcesPath, 'uu-native-capture.exe') :
-      path.join(__dirname, '..', 'build', 'native-capture', 'Release', 'uu-native-capture.exe');
+    const binary = nativeCaptureBinary();
     if (!fs.existsSync(binary)) return false;
     const target = { frame: win.webContents.mainFrame, token };
     const available = () => canShareScreen(session, true) && session.nativeCapture?.target === target &&
       session.screen === permittedDisplay &&
       win && !win.isDestroyed() && win.webContents.mainFrame === target.frame &&
       target.frame.url === DISPLAY_URI;
-    const worker = openNativeCapture({ binary, bounds, target, sharedTexture, available,
+    let prepared;
+    if (session.preparedCapture && display === undefined) {
+      if (session.secureDesktop || session.restartPending || clientLocked()) {
+        stopSessionCapture(session);
+        return false;
+      }
+      prepared = session.preparedCapture.take(bounds);
+      session.preparedCapture = undefined;
+      if (!prepared) return false;
+    }
+    const worker = openNativeCapture({ binary, bounds, target, sharedTexture, available, prepared,
+      preferDxgi: !!prepared && !privacyScreen,
       maxFps: session.initialQuality?.fps || undefined,
       readbackOnHdr: true,
       readbackFrame: (frame) => target.frame.send('remote:native-capture-readback', { token, ...frame }),
@@ -4352,9 +4626,8 @@ function bindIpc() {
       cursorChanged: (sample) => win.webContents.send('remote:native-capture-cursor', { token, sample }),
       bitmapReady: (bitmap) => win.webContents.send('remote:native-capture-cursor-bitmap', { token, bitmap }) });
     session.nativeCapture = { target, worker };
-    // The initial answer can travel while the authorized capture produces its first frame.
-    // Switching an active stream still waits for a frame from the newly selected display.
-    const ready = await (display === undefined ? worker.configured : worker.started);
+    // A prepared source must deliver a frame before replacing the normal capture path.
+    const ready = await (display === undefined && !prepared ? worker.configured : worker.started);
     if (!ready || !worker.capturing()) return null;
     return { width: bounds.width, height: bounds.height, ...worker.displayColor() };
   }
@@ -4376,58 +4649,44 @@ function bindIpc() {
     stopSessionCapture(active, failed === true);
     return true;
   });
-  handle('remote:hdr-media-start', ({ id, request, relay, quality, maxHeight = 1080 } = {}) => {
+  handle('remote:hdr-media-start', ({ id, request, relay, quality, maxHeight = 1080, avc = false, lan = false } = {}) => {
     const session = active;
     quality = verifiedQuality(quality);
     const startup = session?.initialHdrApproved && session.initialHdr && session.initialHdr.request === request &&
       session.initialHdr.maxHeight === maxHeight && relay === false &&
       confirmedStartupQuality(session.initialQuality, quality, { allowHdr: true });
     if (!canShareScreen(session) || session.id !== id || (!session.established && !startup) || session.secureDesktop ||
-        session.restartPending || session.hdrMedia || clientLocked() || process.env.UU_QA_DIR ||
+        session.restartPending || clientLocked() || process.env.UU_QA_DIR ||
         typeof request !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(request) ||
         typeof relay !== 'boolean' || relay !== (session.usingRelay === true) ||
-        !quality?.hdr || ![720, 1080, 1440, 2160].includes(maxHeight)) return false;
-    const monitor = findDisplay(session.screen);
-    if (!monitor) return false;
-    const servers = relay ? session.relayServer && [session.relayServer] :
-      stunServers(profile.origin).map((url) => ({ urls: [url] }));
-    if (!servers) return false;
-    const binary = app.isPackaged ? path.join(process.resourcesPath, 'uu-hdr-media.exe') :
-      path.join(__dirname, '..', 'build', 'native-capture', 'Release', 'uu-hdr-media.exe');
-    if (!fs.existsSync(binary)) return false;
-    const [left, top, physicalWidth, physicalHeight] = physicalDisplayBounds(monitor);
-    const encoding = hdrStreamSettings(quality, physicalWidth, physicalHeight, maxHeight);
-    const media = { request, display: session.screen };
-    session.hdrMedia = media;
-    try {
-      media.worker = startHdrMedia({
-        binary,
-        configuration: { servers, relay, x: left + Math.floor(physicalWidth / 2),
-          y: top + Math.floor(physicalHeight / 2), ...encoding },
-        offer: (sdp) => {
-          if (!canShareScreen(session) || session.hdrMedia !== media || media.display !== session.screen ||
-              session.secureDesktop || session.restartPending) {
-            stopSessionHdrMedia(session);
-            return;
-          }
-          announce('hdr-media-offer', { id, request, sdp });
-        },
-        ended: () => {
-          if (session.hdrMedia !== media) return;
-          stopSessionHdrMedia(session);
-          announce('hdr-media-ended', { id, request });
-        }
-      });
-      return true;
-    } catch {
-      stopSessionHdrMedia(session);
-      return false;
+        (avc === true ? !nativeAvcQuality(quality) || (quality.height && maxHeight > quality.height) : !quality?.hdr) ||
+        ![720, 1080, 1440, 2160].includes(maxHeight)) return false;
+    const media = session.hdrMedia;
+    if (!media) return openSessionHdrMedia(session, request, quality, maxHeight, relay, false, !relay && lan === true);
+    if (!startup || !media.preparing || media.request !== request || media.display !== session.screen) return false;
+    media.preparing = false;
+    if (media.pendingOffer) {
+      announce('hdr-media-offer', media.pendingOffer);
+      media.pendingOffer = undefined;
     }
+    return true;
+  });
+  handle('remote:hdr-media-update', ({ id, request, quality, maxHeight } = {}) => {
+    const session = active;
+    if (!canShareScreen(session) || session.id !== id || !session.hdrMedia ||
+        session.hdrMedia.request !== request) return false;
+    const next = verifiedQuality(quality);
+    const target = findDisplay(session.screen);
+    const current = session.hdrMedia;
+    const limit = maxHeight ?? current.maxHeight;
+    if (![720, 1080, 1440, 2160].includes(limit)) return false;
+    const compatible = current.quality.hdr ? next?.hdr : nativeAvcQuality(next);
+    return Boolean(compatible && target && switchSessionHdrMedia(session, target, session.screen, next, limit));
   });
   handle('remote:hdr-media-answer', ({ id, request, sdp } = {}) => {
     const session = active;
     const media = session?.hdrMedia;
-    return Boolean(canShareScreen(session) && session.id === id && session.established && media && media.request === request &&
+    return Boolean(canShareScreen(session) && session.id === id && session.established && media && !media.preparing && media.request === request &&
       media.display === session.screen && !session.secureDesktop && !session.restartPending &&
       media.worker?.answer(sdp));
   });
@@ -4456,6 +4715,12 @@ function bindIpc() {
     if (refresh === true) app.emit('uu-invalidate-desktop-sources', false);
     session.captureRequest = grant;
     session.switchCapture = undefined;
+    const media = session.hdrMedia;
+    if (media && !preview && target !== session.screen && session.established &&
+        !session.secureDesktop && !session.restartPending && !clientLocked()) {
+      const monitor = findDisplay(target);
+      if (monitor) media.worker.prepareSource(hdrSource(monitor, media.quality, media.maxHeight));
+    }
     try {
       await win.webContents.executeJavaScript('window.dispatchEvent(new Event("remote-capture-approved"))', true);
     } catch (error) {
@@ -4491,6 +4756,7 @@ function bindIpc() {
       videoQualityByOrigin: updateVideoQualityChoice(profile.videoQualityByOrigin, profile.origin, peer, null) };
     persistProfile(value);
     profile = value;
+    clearDeviceLogins(peer);
     const message = '已删除该设备的本机配对。';
     if (active?.peer === peer) closeSession(message, true, false, false, active.role === 'host' ? 'authorization-revoked' : undefined);
     if (activeFileSession?.peer === peer) closeFileSession(message, true, false,
@@ -4730,6 +4996,7 @@ function createWindow() {
 }
 
 function pauseHosting(message) {
+  clearDeviceLogins();
   hostingPaused = true;
   finishClientLockPrompt(clientLockPrompt);
   hostCode = undefined;
@@ -4740,6 +5007,7 @@ function pauseHosting(message) {
 }
 
 function onWindowsLocked() {
+  clearDeviceLogins();
   windowsSessionLocked = true;
   const session = active;
   if (privacyScreen || profile?.keepSessionOnLock === false || session?.role !== 'host' || !session.established ||
@@ -4822,12 +5090,21 @@ app.on('second-instance', (_event, _argv, _workingDirectory, additionalData) => 
   }
 });
 app.whenReady().then(() => {
+  if (app.isPackaged) {
+    void cleanupUpdate(path.dirname(process.execPath)).catch(() => {});
+    if (process.env.OWN_REMOTE_UPDATE_FAILED === '1') {
+      delete process.env.OWN_REMOTE_UPDATE_FAILED;
+      dialog.showErrorBox('更新失败', '已恢复原版本。请关闭占用程序文件的进程并确认安装目录可写，再重试更新。');
+    }
+  }
   loadProfile();
   protocol.handle(remoteMediaScheme, remoteMedia.serve);
   clientLock.start();
   restoreStartupHosting();
   windowsSessionLocked = hostingPaused = powerMonitor.getSystemIdleState(1) === 'locked';
-  bindIpc();
+  const encoder = app.getGPUInfo('complete').then(({ gpuDevice }) =>
+    encoderCache(app.getPath('userData'), gpuDevice, process.versions.chrome)).catch(() => undefined);
+  bindIpc(encoder);
   registerBossShortcut();
   createWindow();
   // Start loading the renderer before synchronizing the service, still before processing any IPC.

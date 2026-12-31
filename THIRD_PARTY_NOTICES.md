@@ -6,3 +6,5 @@
 - Android 依赖 WebRTC Android SDK（BSD 3-Clause）、OkHttp 与 Okio（Apache 2.0）、Kotlin 标准库（Apache 2.0）和 Bouncy Castle Provider（Bouncy Castle License）。版本见 [Android 构建配置](android/app/build.gradle.kts)。发行页的许可证归档包含所用组件的许可文本。
 - 信令服务依赖 Go 标准库和 [Go 模块](signal/go.mod)。发行页的许可证归档包含随二进制分发的依赖许可文本。
 - 部署脚本通过系统软件包管理器安装 coturn 和 Certbot，各自适用其发行许可证。
+
+- 原生视频编码使用 NVIDIA NVENC API 头文件（nv-codec-headers n12.2.72.0）。许可文本随发行版许可证归档提供。

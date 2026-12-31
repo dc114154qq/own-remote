@@ -119,6 +119,8 @@ open class MainActivity : Activity() {
     private lateinit var signaling: Signaling
     private lateinit var egl: EglBase
     private lateinit var factory: PeerConnectionFactory
+    private var decoderFactory: RemoteVideoDecoderFactory? = null
+    private val releasePreparedCodec = Runnable { decoderFactory?.discardPrepared() }
     private lateinit var rootContainer: FrameLayout
     private lateinit var lobbyView: LinearLayout
     private lateinit var serverSetupCard: LinearLayout
@@ -234,6 +236,8 @@ open class MainActivity : Activity() {
     private var attempt: RemoteSession? = null
     private var fileAttempt: RemoteSession? = null
     private var preparedDesktopOffer: PreparedDesktopOffer? = null
+    private var failedLoginTarget: DesktopOfferTarget? = null
+    private var retryLoginAfter = 0L
     private var suggestedDesktopOffer: DesktopOfferTarget? = null
     private var prepareDesktopOfferTask: Runnable? = null
     private var mediaStartupError: String? = null
@@ -350,6 +354,10 @@ open class MainActivity : Activity() {
         pendingNetworkSession = null
         val changed = defaultNetworkChange.finish() ?: return@Runnable
         if (foreground && session != null && attempt === session) session.onDefaultNetworkChanged(changed)
+        if (canPrepareDesktopOffer()) {
+            discardDesktopOffer()
+            scheduleDesktopOffer(suggestedDesktopOffer)
+        }
     }
     private var reconnectDelayMs = 2_000L
     private var lastDevicesEvent: JSONObject? = null
@@ -443,7 +451,7 @@ open class MainActivity : Activity() {
                 val result = runCatching { createStartupMedia() }
                 // Activity's handler still delivers this cleanup after session callbacks are removed.
                 runOnUiThread {
-                    if (destroying || isFinishing || !::renderer.isInitialized) {
+                    if (destroying || isFinishing || !::rootContainer.isInitialized) {
                         result.getOrNull()?.release()
                     } else {
                         result.mapCatching { attachStartupMedia(it) }.onFailure {
@@ -453,7 +461,7 @@ open class MainActivity : Activity() {
                             status(message)
                         }.onSuccess {
                             if (shortcutTarget != null) lastDevicesEvent?.let(::connectDeviceShortcut)
-                            else scheduleDesktopOffer(suggestedDesktopOffer)
+                            scheduleDesktopOffer(suggestedDesktopOffer)
                         }
                     }
                 }
@@ -476,7 +484,9 @@ open class MainActivity : Activity() {
         }
     }
 
-    private class StartupMedia(val egl: EglBase, val factory: PeerConnectionFactory) {
+    private class StartupMedia(
+        val egl: EglBase, val factory: PeerConnectionFactory, val decoders: RemoteVideoDecoderFactory,
+    ) {
         fun release() {
             factory.dispose()
             egl.release()
@@ -490,14 +500,15 @@ open class MainActivity : Activity() {
         try {
             val audioDevice = createProbeAudioDeviceModule() ?: remoteAudioDeviceBuilder().createAudioDeviceModule()
             try {
+                val decoders = RemoteVideoDecoderFactory(context.eglBaseContext)
                 val connectionFactory = PeerConnectionFactory.builder()
                     .apply {
                         setFieldTrials(buildWebRtcFieldTrials(forceReceivePlayoutDelay = forceVideoPlayoutDelay))
                         setAudioDeviceModule(audioDevice)
                     }
-                    .setVideoDecoderFactory(RemoteVideoDecoderFactory(context.eglBaseContext))
+                    .setVideoDecoderFactory(decoders)
                     .createPeerConnectionFactory()
-                return StartupMedia(context, connectionFactory)
+                return StartupMedia(context, connectionFactory, decoders)
             } finally {
                 audioDevice.release()
             }
@@ -510,6 +521,8 @@ open class MainActivity : Activity() {
     private fun attachStartupMedia(media: StartupMedia) {
         egl = media.egl
         factory = media.factory
+        decoderFactory = media.decoders
+        buildSessionViews()
         renderer.init(egl.eglBaseContext, null)
         observesFirstSwap = observeFirstVideoSwap()
         androidScreenShare = AndroidScreenShare(this, identity, signaling, factory, egl.eglBaseContext,
@@ -550,6 +563,7 @@ open class MainActivity : Activity() {
         cancelReconnect()
         main.removeCallbacks(shortcutTimeout)
         shortcutTarget = target
+        scheduleDesktopOffer(suggestedDesktopOffer)
         updatePendingConnectionButton()
         status("正在确认电脑在线状态…")
         main.postDelayed(shortcutTimeout, 20_000L)
@@ -786,6 +800,11 @@ open class MainActivity : Activity() {
         lobbyView.addView(settingsScroll, LinearLayout.LayoutParams(-1, 0, 1f))
         rootDecor.fitSystemWindows(lobbyView)
         rootContainer.addView(lobbyView, FrameLayout.LayoutParams(-1, -1))
+        setContentView(rootContainer)
+        window.decorView.post { applyLightSystemBars(!inSession) }
+    }
+
+    private fun buildSessionViews() {
         buildFileWorkspace()
 
         // Fullscreen edge-to-edge viewer container
@@ -823,12 +842,18 @@ open class MainActivity : Activity() {
                 }
             }
         }
-        val supportsHdr = sessionHdrDecoder() != null
+        val supportsNativeVideo = sessionHdrDecoder() != null || Build.VERSION.SDK_INT >= 29
         renderer = createSessionRenderer().apply {
             contentDescription = "远程 Windows 画面"
             isClickable = false
             isFocusable = false
-            if (supportsHdr) setZOrderMediaOverlay(true)
+            if (supportsNativeVideo) {
+                // Keep the SDR layer above the decoder until MediaCodec presents a real HDR frame.
+                setZOrderMediaOverlay(true)
+                if (Build.VERSION.SDK_INT >= 34) {
+                    setSurfaceLifecycle(android.view.SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
+                }
+            }
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             setEnableHardwareScaler(false)
         }
@@ -839,7 +864,7 @@ open class MainActivity : Activity() {
                 override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
             })
         }
-        if (supportsHdr) {
+        if (supportsNativeVideo) {
             hdrViewerSurface = HdrViewerSurface(renderer) { updateVideoRefreshRate() }.also { hdr ->
                 viewer.addView(hdr.view, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             }
@@ -958,8 +983,6 @@ open class MainActivity : Activity() {
 
         buildRemoteKeyboard()
         rootContainer.addView(viewer, FrameLayout.LayoutParams(-1, -1))
-        setContentView(rootContainer)
-        window.decorView.post { applyLightSystemBars(!inSession) }
     }
 
     private fun buildFileWorkspace() {
@@ -3239,13 +3262,17 @@ open class MainActivity : Activity() {
                 }
                 val local = identity.localDevices(activeOrigin, onlineDeviceIds)
                 lastDevicesEvent = local
-                showDevices(local)
                 resumeAfterSignaling(local)
                 connectDeviceShortcut(local)
+                showDevices(local)
             }
             "message" -> event.optJSONObject("message")?.let {
                 val from = event.optString("from")
                 val sid = it.optString("session")
+                preparedDesktopOffer?.takeIf { login -> login.id == sid }?.let { login ->
+                    login.receive(from, it)
+                    return
+                }
                 if (it.optString("kind") == "wol-result") {
                     val bodyRaw = runCatching { fromBase64(it.optString("body"), 2048).toString(Charsets.UTF_8) }.getOrNull()
                     val payload = bodyRaw?.let { txt -> runCatching { JSONObject(txt) }.getOrNull() }
@@ -3261,6 +3288,12 @@ open class MainActivity : Activity() {
             }
             "session-ended" -> {
                 val session = event.optString("session")
+                if (preparedDesktopOffer?.id == session) {
+                    preparedDesktopOffer?.discard(notify = false)
+                    preparedDesktopOffer = null
+                    requestDevicePresence()
+                    return
+                }
                 val revoked = event.opt("reason") == "device-revoked"
                 if (androidScreenShare?.endedByServer(session, revoked) != true) {
                     val endedSession = listOfNotNull(fileAttempt, attempt).firstOrNull { it.id == session } ?: return
@@ -4032,16 +4065,30 @@ open class MainActivity : Activity() {
         return true
     }
 
-    private fun scheduleDesktopOffer(target: DesktopOfferTarget?) {
-        if (target != null && preparedDesktopOffer?.target == target && canPrepareDesktopOffer()) return
+    private fun scheduleDesktopOffer(suggestion: DesktopOfferTarget?) {
+        val target = shortcutTarget?.let {
+            DesktopOfferTarget(it.origin, it.peer, identity.savedAudioMode(it.origin, it.peer) == AudioMode.SILENT)
+        } ?: suggestion
+        if (target != null && preparedDesktopOffer?.target == target && canPrepareDesktopOffer() &&
+            signaling.ready && target.peer in onlineDeviceIds) return
         discardDesktopOffer()
-        if (target == null || !canPrepareDesktopOffer()) return
+        if (target == null || !canPrepareDesktopOffer() || !signaling.ready || target.peer !in onlineDeviceIds ||
+            (target == failedLoginTarget && SystemClock.elapsedRealtime() < retryLoginAfter)) return
         val task = Runnable {
             prepareDesktopOfferTask = null
-            if (canPrepareDesktopOffer() && activeOrigin == target.origin && identity.quickPermissions(target.origin, target.peer) != null) {
+            if (canPrepareDesktopOffer() && activeOrigin == target.origin && signaling.ready && target.peer in onlineDeviceIds &&
+                identity.quickPermissions(target.origin, target.peer) != null) {
                 preparedDesktopOffer = runCatching {
-                    PreparedDesktopOffer.create(factory, main, target) { failed ->
-                        if (preparedDesktopOffer === failed) discardDesktopOffer()
+                    PreparedDesktopOffer.create(factory, main, target, signaling, identity, ::sessionHdrDecoder) { failed ->
+                        if (preparedDesktopOffer === failed) {
+                            val renew = failed.connected()
+                            discardDesktopOffer()
+                            if (renew) scheduleDesktopOffer(suggestedDesktopOffer)
+                            else {
+                                failedLoginTarget = target
+                                retryLoginAfter = SystemClock.elapsedRealtime() + 30_000L
+                            }
+                        }
                     }
                 }.getOrNull()
             }
@@ -4052,14 +4099,14 @@ open class MainActivity : Activity() {
 
     private fun canPrepareDesktopOffer(): Boolean = mediaReady && foreground && !destroying &&
         attempt == null && fileAttempt == null && !inSession && lobbyView.visibility == View.VISIBLE &&
-        reconnectRequest == null && shortcutTarget == null && androidScreenShare?.busy() != true
+        reconnectRequest == null && androidScreenShare?.busy() != true
 
     private fun takeDesktopOffer(target: DesktopOfferTarget?): PreparedDesktopOffer? {
         prepareDesktopOfferTask?.let(main::removeCallbacks)
         prepareDesktopOfferTask = null
         val prepared = preparedDesktopOffer ?: return null
         preparedDesktopOffer = null
-        if (prepared.target == target && prepared.description != null) return prepared
+        if (prepared.target == target && prepared.available()) return prepared
         prepared.discard()
         return null
     }
@@ -4331,6 +4378,13 @@ open class MainActivity : Activity() {
                     }
                 },
                 preparedOffer = prepared,
+                retryWithoutLogin = {
+                    if (!destroying && foreground && attempt == null && signaling.ready && activeOrigin == sessionOrigin &&
+                        identity.quickPermissions(sessionOrigin, peer) != null) {
+                        discardDesktopOffer()
+                        begin(peer, null, permissions, quickConnect = true, peerName = peerName, viewingConnection = viewingConnection)
+                    }
+                },
                 allowRelayFallback = preferences.getBoolean("relay_fallback", false),
             )
             if (fileOnly) {
@@ -4398,7 +4452,12 @@ open class MainActivity : Activity() {
         stableVideoViewport.reset()
         mouseButtons.reset()
         requestedQuality = identity.savedQuality(activeOrigin, peer).let {
-            if (requireAndroidShare) it.copy(hdr = false) else it
+            if (requireAndroidShare || sessionHdrDecoder() == null) it.copy(hdr = false) else it
+        }
+        clearPreparedCodec()
+        if (!requireAndroidShare && !requestedQuality.hdr && !sessionUsesWirelessDisplay) {
+            decoderFactory?.prepareH264()
+            main.postDelayed(releasePreparedCodec, 5_000L)
         }
         confirmedQuality = VideoQuality(hdr = requestedQuality.hdr)
         qualityFeedback = null
@@ -4718,7 +4777,8 @@ open class MainActivity : Activity() {
         }
         if (::miniHud.isInitialized && miniHudVisible) {
             val latency = if (text.endsWith("ms")) "链路 RTT $text" else text
-            val report = listOfNotNull(latency, decodedVideo?.substringBefore(" · "), renderFpsLabel()).joinToString(" · ")
+            val format = if (wantsHdrOutput()) hdrPlaybackStatus else decodedVideo?.substringBefore(" · ")
+            val report = listOfNotNull(latency, format, renderFpsLabel()).joinToString(" · ")
             if (miniHud.text.toString() != report) miniHud.text = report
         }
     }
@@ -4782,6 +4842,7 @@ open class MainActivity : Activity() {
             attempt = null
             activePeerId = null
             inSession = false
+            clearPreparedCodec()
             viewerGeneration++
             awaitingFirstSwap.set(-1)
             decodedFrameCadence = null
@@ -4968,8 +5029,9 @@ open class MainActivity : Activity() {
             isChecked = requestedQuality.chroma444
         }
         val hdrBox = CheckBox(this).apply {
-            text = "HDR 10-bit（关闭后显示 SDR）"
-            isChecked = requestedQuality.hdr
+            isEnabled = hdrViewerSurface != null && sessionHdrDecoder() != null && attempt?.isAndroidScreenShare() != true
+            text = if (isEnabled) "HDR 10-bit" else "HDR 10-bit（当前设备或会话不支持）"
+            isChecked = isEnabled && requestedQuality.hdr
         }
         panel.addView(chroma444Box)
         panel.addView(hdrBox)
@@ -5051,20 +5113,12 @@ open class MainActivity : Activity() {
         if (applied) updateVideoRefreshRate()
     }
 
-    private fun wantsHdrOutput() = requestedQuality.hdr && attempt?.isAndroidScreenShare() != true
+    private fun wantsHdrOutput() = hdrViewerSurface?.active == true
 
     private fun refreshHdrPresentation() {
         val hdr = wantsHdrOutput()
         renderer.visibility = if (hdr) View.INVISIBLE else View.VISIBLE
-        if (hdr) {
-            val playing = hdrViewerSurface?.active == true
-            connectingOverlay.visibility = if (playing) View.GONE else View.VISIBLE
-            if (!playing) {
-                connectingOverlay.text = hdrPlaybackStatus?.let { "$it。关闭 HDR 可显示 SDR。" } ?: "正在等待首个 HDR 画面…"
-            }
-        } else if (connectingOverlay.visibility == View.VISIBLE) {
-            connectingOverlay.text = attempt?.waitingForVideoText() ?: "正在连接…"
-        }
+        if (hdr) connectingOverlay.visibility = View.GONE
     }
 
     private fun updateVideoRefreshRate() {
@@ -5088,14 +5142,21 @@ open class MainActivity : Activity() {
         refreshDrawerDisplayPage()
     }
 
-    private fun renderFpsLabel(): String? =
-        presentedFrameRate?.framesPerSecond(SystemClock.elapsedRealtime())?.let { "画面 $it fps" }
+    private fun renderFpsLabel(): String? {
+        val now = SystemClock.elapsedRealtime()
+        val fps = if (wantsHdrOutput()) attempt?.nativeVideoFps(now) else presentedFrameRate?.framesPerSecond(now)
+        return fps?.let { "画面 $it fps" }
+    }
 
     private fun refreshQualityText() {
         val request = "请求 ${requestedQuality.summary()}"
         val hdr = hdrViewerSurface?.active == true
-        val current = if (hdr) hdrPlaybackStatus else decodedVideo?.substringBefore(" · ")?.let { "实际 $it" }
-        val text = listOfNotNull(request, current, if (hdr) null else renderFpsLabel(),
+        val current = when {
+            hdr -> hdrPlaybackStatus
+            requestedQuality.hdr -> if (hdrPlaybackStatus == null) "正在准备 HDR" else "正在显示 SDR"
+            else -> decodedVideo?.substringBefore(" · ")?.let { "实际 $it" }
+        }
+        val text = listOfNotNull(request, current, renderFpsLabel(),
             if (hdr) null else hdrPlaybackStatus ?: qualityFeedback).joinToString(" ｜ ")
         if (qualityView.text.toString() != text) qualityView.text = text
         refreshDiagnostics()
@@ -7004,7 +7065,7 @@ open class MainActivity : Activity() {
             release()
             return true
         }
-        if (fileWorkspace.visibility == View.VISIBLE && fileAttempt != null) {
+        if (fileAttempt != null && fileWorkspace.visibility == View.VISIBLE) {
             if (inSession && attempt != null) {
                 fileWorkspace.visibility = View.GONE
                 viewer.visibility = View.VISIBLE
@@ -7027,7 +7088,13 @@ open class MainActivity : Activity() {
         if (!handleSessionBack()) super.onBackPressed()
     }
 
+    private fun clearPreparedCodec() {
+        main.removeCallbacks(releasePreparedCodec)
+        releasePreparedCodec.run()
+    }
+
     override fun onStop() {
+        clearPreparedCodec()
         foreground = false
         discardDesktopOffer()
         clearMouseLock()
@@ -7072,6 +7139,7 @@ open class MainActivity : Activity() {
 
     override fun onDestroy() {
         destroying = true
+        clearPreparedCodec()
         discardDesktopOffer()
         clearMouseLock()
         if (androidScreenShare?.busy() == true) androidScreenShare?.stop("本机退出，屏幕共享已结束")

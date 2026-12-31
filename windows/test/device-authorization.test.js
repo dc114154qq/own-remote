@@ -18,7 +18,7 @@ function identity() {
   return { key: pair.privateKey, id: pair.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url') };
 }
 
-function fixture(nativeWorker) {
+function fixture(nativeWorker, hdrWorker, prepareNativeDesktop) {
   const host = identity();
   const viewer = identity();
   const handlers = new Map();
@@ -125,9 +125,10 @@ function fixture(nativeWorker) {
           return child;
         }
       };
-      if (name === 'node:fs') return { existsSync: () => Boolean(nativeWorker),
+      if (name === './hdr-media' && hdrWorker) return { startHdrMedia: hdrWorker };
+      if (name === 'node:fs') return { existsSync: () => Boolean(nativeWorker || hdrWorker),
         writeFileSync: (_target, value) => { saved = JSON.parse(value); }, renameSync() {} };
-      if (name === './native-capture' && nativeWorker) return { openNativeCapture: nativeWorker };
+      if (name === './native-capture' && nativeWorker) return { openNativeCapture: nativeWorker, prepareNativeDesktop };
       if (name === './file-transfer') return { FileTransfer: class { async close() {} } };
       return name.startsWith('.') ? require(path.resolve(appDir, name)) : require(name);
     },
@@ -154,6 +155,131 @@ function fixture(nativeWorker) {
   return { ...data, ipc, events, offer, peerSignal, lastClose, confirmations, curtain: () => curtain,
     consentCount: () => consentCount, saved: () => saved, writtenInput, inputStarts: () => inputStarts };
 }
+
+test('live HDR updates require the active request and an approved screen on the same route', async () => {
+  const f = fixture();
+  const secret = randomBytes(16);
+  f.setCode(secret);
+  f.confirmations.push({ response: 2, checkboxChecked: true });
+  const id = await f.offer({ secret });
+  f.ipc('remote:signal', { id, kind: 'answer', payload: { sdp } });
+  assert.equal(f.ipc('remote:established', id), true);
+  const session = f.state().active;
+  const request = randomBytes(16).toString('base64url');
+  const quality = { hdr: true, width: 1920, height: 1080, fps: 60, bitrateKbps: 8000 };
+  const sources = [];
+  let stopped = false;
+  session.hdrMedia = { request, quality, maxHeight: 1440, relay: false, display: '101',
+    worker: { switchSource(source) { sources.push(source); return true; }, stop() { stopped = true; } } };
+  const update = (fields) => f.ipc('remote:hdr-media-update', { id, request, quality, ...fields });
+  assert.equal(update({ request: 'stale' }), false);
+  assert.equal(update({ quality: { ...quality, hdr: false } }), false);
+  assert.throws(() => f.ipc('remote:switch-display', { id, display: '202' }));
+  assert.equal(sources.length, 0);
+  session.switchCapture = { display: '202', expires: performance.now() + 1000 };
+  assert.equal(f.ipc('remote:switch-display', { id, display: '202' }).hdrRequest, request);
+  assert.equal(sources[0].x, 2880);
+  assert.equal(update({ quality: { ...quality, fps: 30 } }), true);
+  assert.equal(sources[1].fps, 30);
+  assert.equal(sources[1].x, 2880);
+  session.restartPending = true;
+  assert.equal(update({}), false);
+  assert.equal(stopped, true);
+  assert.equal(sources.length, 2);
+  f.close();
+});
+
+test('device login reserves no desktop and promotion rechecks the pin, challenge and current permissions', async () => {
+  const loginSdp = 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 ' + fingerprint + '\r\n';
+  for (const outcome of ['unknown', 'media', 'not-ready', 'fingerprint', 'nonce', 'forgotten', 'cancel', 'expired', 'locked', 'promote']) {
+    const f = fixture();
+    const loginId = randomBytes(16).toString('base64url');
+    if (outcome !== 'unknown') f.trustController(['view', 'input']);
+    const login = { permissions: [], directOnly: true, deviceLogin: true, issuedAt: Date.now(),
+      sdp: outcome === 'media' ? sdp : loginSdp };
+    await f.peerSignal('offer', loginId, login);
+    assert.equal(f.state().active, undefined);
+    assert.equal(f.canInput(loginId), false);
+    assert.equal(f.consentCount(), 0);
+    assert.equal(f.events.some(({ type }) => type === 'host-offer'), false);
+    const offers = () => f.events.filter(({ type }) => type === 'login-offer');
+    if (['unknown', 'media'].includes(outcome)) {
+      assert.equal(offers().length, 0);
+      continue;
+    }
+    await f.peerSignal('offer', loginId, login);
+    assert.equal(offers().length, 1);
+    const send = (kind, payload) => f.ipc('remote:login-signal', { id: loginId, kind, payload });
+    assert.equal(send('answer', { sdp }), false);
+    assert.equal(send('answer', { sdp: loginSdp }), true);
+    const answer = JSON.parse(Buffer.from(f.outgoing.at(-1).message.body, 'base64url'));
+    assert.equal(answer.deviceLogin, true);
+    assert.ok(answer.challenge);
+    if (outcome !== 'not-ready') assert.equal(send('connected'), true);
+    if (outcome === 'cancel') await f.peerSignal('close', loginId, {});
+    if (outcome === 'expired') f.end(loginId, 'expired');
+    if (outcome === 'locked') f.lockWindows();
+    if (outcome === 'forgotten') f.ipc('remote:forget', { peer: f.viewer.id });
+    if (outcome === 'promote') f.trustController(['view']);
+    const session = randomBytes(16).toString('base64url');
+    const activate = { loginId, loginChallenge: outcome === 'nonce' ? 'wrong' : answer.challenge,
+      permissions: ['view', 'input'], directOnly: true, issuedAt: Date.now(),
+      sdp: outcome === 'fingerprint' ? sdp.replace(fingerprint, fingerprint.replace('EF', 'AB')) : sdp };
+    await f.peerSignal('offer', session, activate);
+    if (outcome === 'promote') {
+      assert.deepEqual([...f.state().active.permission], ['view']);
+      assert.equal(f.events.find(({ type }) => type === 'host-offer').loginId, loginId);
+      f.close();
+      await f.peerSignal('offer', randomBytes(16).toString('base64url'), activate);
+    }
+    assert.equal(f.state().active, undefined, outcome);
+    assert.equal(f.inputStarts(), 0);
+    send('close');
+  }
+});
+
+test('login prewarms one GPU source but capture requires desktop authorization and the original display', async () => {
+  for (const outcome of ['connect', 'cancel', 'changed', 'revoked']) {
+    const actions = [];
+    const child = {};
+    const f = fixture(options => {
+      assert.equal(options.prepared, child);
+      actions.push('start');
+      return { started: Promise.resolve(true), capturing: options.available, displayColor: () => ({}),
+        stop() { actions.push('finish'); } };
+    }, undefined, () => {
+      actions.push('prepare');
+      return { ready: () => true, take: () => child, stop() { actions.push('cancel'); } };
+    });
+    f.trustController(['view']);
+    const loginId = randomBytes(16).toString('base64url');
+    const loginSdp = 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 ' + fingerprint + '\r\n';
+    await f.peerSignal('offer', loginId, { deviceLogin: true, issuedAt: Date.now(), directOnly: true,
+      permissions: [], sdp: loginSdp });
+    const send = (kind, payload) => f.ipc('remote:login-signal', { id: loginId, kind, payload });
+    assert.equal(send('answer', { sdp: loginSdp }), true);
+    const loginChallenge = JSON.parse(Buffer.from(f.outgoing.at(-1).message.body, 'base64url')).challenge;
+    assert.deepEqual(actions, []);
+    assert.equal(send('connected'), true);
+    assert.equal(await f.ipc('remote:native-capture-start', { id: loginId, token: randomUUID() }), false);
+    assert.deepEqual(actions, ['prepare']);
+    if (outcome === 'cancel') await f.peerSignal('close', loginId, {});
+    else if (outcome === 'revoked') f.ipc('remote:forget', { peer: f.viewer.id });
+    else {
+      const id = randomBytes(16).toString('base64url');
+      await f.peerSignal('offer', id, { loginId, loginChallenge, permissions: ['view'], issuedAt: Date.now(),
+        preferredDisplay: outcome === 'changed' ? '202' : '101', directOnly: true, cursorOverlay: true, sdp });
+      const hostOffer = f.events.find(({ type }) => type === 'host-offer');
+      assert.equal(hostOffer.nativePrepared, outcome === 'connect');
+      if (outcome === 'connect') {
+        assert.deepEqual(actions, ['prepare']);
+        assert.equal((await f.ipc('remote:native-capture-start', { id, token: randomUUID() })).width, 1920);
+      }
+      f.close();
+    }
+    assert.deepEqual(actions, outcome === 'connect' ? ['prepare', 'start', 'finish'] : ['prepare', 'cancel']);
+  }
+});
 
 test('registered devices host on the primary screen by default and a saved stop stays off', async () => {
   const f = fixture();
@@ -434,6 +560,35 @@ test('the signed startup receipt requires the same offer and a usable capture', 
   f.close();
 });
 
+test('prepared HDR remains local until the matching signed answer and is stopped on a rejected quality', async () => {
+  const quality = { width: 1920, height: 1080, fps: 60, bitrateKbps: 8000, hdr: true };
+  const request = { request: 'abcdefghijklmnopqrstuv', maxHeight: 1440 };
+  for (const accepted of [false, true]) {
+    let stopped = 0;
+    const workers = [];
+    const f = fixture(undefined, (worker) => {
+      workers.push(worker);
+      return { stop() { stopped++; }, answer: () => true };
+    });
+    f.trustController(['view']);
+    const id = await f.offer({ permissions: ['view'], initialQuality: quality, initialHdr: request });
+    const start = (value) => f.ipc('remote:hdr-media-start', { id, ...request, quality: value, relay: false });
+    const offers = () => f.events.filter(({ type }) => type === 'hdr-media-offer');
+    assert.equal(workers.length, 1);
+    workers[0].offer('local offer');
+    assert.equal(offers().length, 0);
+    assert.equal(start(quality), false);
+    f.ipc('remote:signal', { id, kind: 'answer', payload: { sdp, initialQualityApplied: accepted ? quality : undefined } });
+    assert.equal(start({ ...quality, fps: 30 }), false);
+    assert.equal(start(quality), accepted);
+    assert.equal(offers().length, accepted ? 1 : 0);
+    assert.equal(stopped, accepted ? 0 : 1);
+    assert.equal(workers.length, 1);
+    f.close();
+    assert.equal(stopped, 1);
+  }
+});
+
 test('only a remembered desktop can confirm HDR in the initial signed answer', async () => {
   const f = fixture();
   const hdr = { width: 0, height: 0, fps: 0, bitrateKbps: 0, hdr: true };
@@ -709,4 +864,47 @@ test('a server device revocation ends both rooms even when the file notice arriv
   assert.equal(f.state().controllerRecovery, undefined);
   assert.equal(f.saved().trustedHosts[f.viewer.id], undefined);
   assert.deepEqual(f.events.filter(({ type }) => type === 'closed').map(({ id }) => id), [files.id, desktop.id]);
+});
+
+test('native H264 requires an established direct session and compatible SDR settings', async () => {
+  const starts = [];
+  const prepared = [];
+  const f = fixture(undefined, options => {
+    starts.push(options);
+    return { stop() {}, prepareSource: source => prepared.push(source) };
+  });
+  const secret = randomBytes(16);
+  f.setCode(secret);
+  f.confirmations.push({ response: 2, checkboxChecked: true });
+  const id = await f.offer({ secret });
+  f.ipc('remote:signal', { id, kind: 'answer', payload: { sdp } });
+  const request = randomBytes(16).toString('base64url');
+  const quality = { width: 2560, height: 1440, fps: 60, bitrateKbps: 8000 };
+  const start = (fields = {}) => f.ipc('remote:hdr-media-start',
+    { id, request, quality, maxHeight: 1440, relay: false, avc: true, ...fields });
+  assert.equal(start(), false);
+  assert.equal(f.ipc('remote:established', id), true);
+  assert.equal(start({ avc: false }), false);
+  assert.equal(start({ maxHeight: 2160 }), false);
+  assert.equal(start({ quality: { ...quality, hdr: true } }), false);
+  assert.equal(start({ quality: { ...quality, chroma444: true } }), false);
+  assert.equal(start({ quality: { ...quality, fps: 121 } }), false);
+  assert.equal(starts.length, 0);
+  assert.equal(start(), true);
+  assert.equal(starts[0].configuration.avc, true);
+  starts[0].connected();
+  assert.equal(prepared.length, 1);
+  assert.equal(prepared[0].x, 2880);
+  assert.equal(f.state().active.screen, '101');
+  assert.equal(start(), false);
+  assert.equal(f.ipc('remote:hdr-media-stop', { id, request }), true);
+  for (const fps of [0, 90, 120, 144]) {
+    assert.equal(start({ quality: { width: 0, height: 0, fps, bitrateKbps: 0 } }), true);
+    const source = starts.at(-1).configuration;
+    assert.equal(source.fps, fps || 60);
+    assert.equal(source.adaptive, true);
+    assert.equal(source.avc, true);
+    assert.equal(f.ipc('remote:hdr-media-stop', { id, request }), true);
+  }
+  f.close();
 });

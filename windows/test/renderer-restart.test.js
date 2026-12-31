@@ -26,6 +26,7 @@ function harness({ repeat = true, count = 0, realDrop = false, input } = {}) {
   const requests = [];
   const closed = [];
   const remote = {
+    async encoderPreference() { return undefined; },
     profile: () => new Promise(() => {}),
     onFileDrop() {},
     onEvent() {},

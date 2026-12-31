@@ -54,18 +54,26 @@ function presetBitrateLimit(preset, width, height, fps) {
   return Math.round(rows[row][column] * 950_000);
 }
 
-function hdrStreamSettings(quality, sourceWidth, sourceHeight, maxHeight) {
-  const fps = Math.min(60, quality.fps || defaultVideoFrameRate);
-  const height = Math.min(quality.height || maxHeight, maxHeight);
+function hdrFrameSize(sourceWidth, sourceHeight, height) {
   const width = qualityResolutions.get(height);
   const shortSide = Math.min(sourceWidth, sourceHeight);
   const longSide = Math.max(sourceWidth, sourceHeight);
   const scale = Math.max(1, longSide / width, shortSide / height);
   const encodedWidth = Math.floor(sourceWidth / scale / 2) * 2;
   const encodedHeight = Math.floor(sourceHeight / scale / 2) * 2;
+  return { encodedWidth, encodedHeight };
+}
+
+function hdrStreamSettings(quality, sourceWidth, sourceHeight, maxHeight) {
+  const fps = quality.fps || defaultVideoFrameRate;
+  // Keep the pixel rate inside H.264 High 5.2 or HEVC Main 10 5.2.
+  const rateLimit = fps > (quality.hdr ? 120 : 60) ? 1440 : 2160;
+  const height = Math.min(quality.height || maxHeight, maxHeight, rateLimit);
+  const { encodedWidth, encodedHeight } = hdrFrameSize(sourceWidth, sourceHeight, height);
   const preset = presetBitrateLimit(quality.preset, encodedWidth, encodedHeight, fps);
-  // Bound the target bitrate to the Main-tier level advertised by the HDR peer.
-  const bitrate = Math.min(maxHeight > 1080 ? 40_000_000 : 20_000_000, preset ?? (quality.bitrateKbps || 12000) * 1000);
+  const ceiling = fps > 60 ? 80_000_000 : maxHeight > 1080 ? 40_000_000 : 20_000_000;
+  const automatic = fps > 60 ? presetBitrateLimit('hd', encodedWidth, encodedHeight, fps) : 12_000_000;
+  const bitrate = Math.min(ceiling, preset ?? (quality.bitrateKbps ? quality.bitrateKbps * 1000 : automatic));
   return { fps, bitrate, height };
 }
 
@@ -288,7 +296,7 @@ function makeQualityRequests() {
 
 if (typeof module !== 'undefined') module.exports = {
   qualityResolutions, qualityFrameRates, defaultVideoFrameRate, maxCustomBitrateKbps, autoQuality, qualityId,
-  verifiedQuality, usesAutoQuality, presetBitrateLimit, hdrStreamSettings, automaticResolutionAfterSlowFrames,
+  verifiedQuality, usesAutoQuality, presetBitrateLimit, hdrFrameSize, hdrStreamSettings, automaticResolutionAfterSlowFrames,
   initialCustomBitrateKbps, customBitrateCapability, customBitrateProgress, customBitrateAt,
   verifiedQualityPreference, controllerQualityForHost,
   startupVideoQuality, confirmedStartupQuality, verifiedHdrRequest, qualityKey,

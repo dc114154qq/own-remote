@@ -86,10 +86,10 @@ async function startNativeCapture(id, display) {
   const run = prepareNativeCapture(id);
   if (!run) return null;
   const { token } = run;
-  run.deadline = setTimeout(() => stopNativeCapture(run, true), 3000);
+  run.deadline = setTimeout(() => stopNativeCapture(run, true), display === undefined ? 300 : 3000);
   try {
     const started = await ipcRenderer.invoke('remote:native-capture-start', { id, token, display });
-    if (started && (display === undefined || await run.first) && nativeCapture === run) {
+    if (started && await run.first && nativeCapture === run) {
       return nativeResult(run, started);
     }
   } catch { /* Use the existing display track if native capture cannot start. */ }
@@ -144,8 +144,11 @@ window.addEventListener('drop', (event) => {
 }, true);
 
 contextBridge.exposeInMainWorld('remote', Object.freeze({
+  encoderPreference: () => ipcRenderer.invoke('remote:encoder-preference'),
+  observeEncoder: (profile, hardware) => ipcRenderer.invoke('remote:encoder-observation', { profile, hardware }),
   startNativeCapture,
   startHdrMedia: (value) => ipcRenderer.invoke('remote:hdr-media-start', value),
+  updateHdrMedia: (value) => ipcRenderer.invoke('remote:hdr-media-update', value),
   answerHdrMedia: (value) => ipcRenderer.invoke('remote:hdr-media-answer', value),
   stopHdrMedia: (value) => ipcRenderer.invoke('remote:hdr-media-stop', value),
   setNativeCaptureFrameRate: (value) => ipcRenderer.invoke('remote:native-capture-rate', value),
@@ -256,6 +259,7 @@ contextBridge.exposeInMainWorld('remote', Object.freeze({
   copyDeviceId: () => ipcRenderer.invoke('remote:copy-device-id'),
   requestCapture: (id, display, purpose, refresh = false) => ipcRenderer.invoke('remote:capture-request', { id, display, purpose, refresh }),
   abandonCapture: (id, display, purpose) => ipcRenderer.invoke('remote:capture-abandon', { id, display, purpose }),
+  loginSignal: (id, kind, payload) => ipcRenderer.invoke('remote:login-signal', { id, kind, payload }),
   signal: (id, kind, payload) => ipcRenderer.invoke('remote:signal', { id, kind, payload }),
   input: (id, event) => ipcRenderer.invoke('remote:input', { id, event }),
   inputTrackpad: (id, display, moves) => ipcRenderer.invoke('remote:input-trackpad', { id, display, moves }),

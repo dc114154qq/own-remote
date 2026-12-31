@@ -13,6 +13,7 @@
 
 #include "frame-pacer.h"
 #include "hdr-encoder.h"
+#include "nv-encoder.h"
 #include "hdr-to-sdr.h"
 #include "yuv-readback.h"
 
@@ -28,8 +29,11 @@
 #include <io.h>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -57,6 +61,8 @@ struct Options {
     bool readback = false;
     bool hdrReadback = false;
     bool readbackOnHdr = false;
+    bool waitForStart = false;
+    bool avc = false;
     unsigned hdrBitrate = 0;
     unsigned hdrHeight = 1080;
 };
@@ -69,16 +75,25 @@ bool parseNumber(std::string_view value, T& destination) {
 
 bool parseOptions(int argc, char** argv, Options& options) {
     unsigned supplied = 0;
-    if (argc == 13 && std::string_view(argv[9]) == "--hdr-hevc" && std::string_view(argv[11]) == "--hdr-height") {
+    const bool deferredDesktop = argc == 11 && std::string_view(argv[9]) == "--readback-on-hdr";
+    options.avc = argc >= 11 && std::string_view(argv[9]) == "--sdr-h264";
+    const bool encoded = options.avc || (argc >= 11 && std::string_view(argv[9]) == "--hdr-hevc");
+    const bool deferredHdr = argc == 14 && encoded &&
+        std::string_view(argv[11]) == "--hdr-height";
+    if ((deferredDesktop || deferredHdr) && std::string_view(argv[argc - 1]) == "--wait-start") {
+        options.waitForStart = true;
+        argc--;
+    }
+    if (argc == 13 && encoded && std::string_view(argv[11]) == "--hdr-height") {
         if (!parseNumber(argv[12], options.hdrHeight) ||
             (options.hdrHeight != 720 && options.hdrHeight != 1080 && options.hdrHeight != 1440 && options.hdrHeight != 2160)) return false;
         argc -= 2;
     }
-    if (argc == 11 && std::string_view(argv[9]) == "--hdr-hevc") {
+    if (argc == 11 && encoded) {
         if (!parseNumber(argv[10], options.hdrBitrate) ||
             options.hdrBitrate < 500000 || options.hdrBitrate > 80000000) return false;
         options.readback = true;
-        options.hdrReadback = true;
+        options.hdrReadback = !options.avc;
         argc -= 2;
     }
     if (argc == 10) {
@@ -369,14 +384,22 @@ public:
         if (parentId == 0 || parentId != options_.parentId) throw CaptureError{"invalid-parent"};
         *parent_.put() = OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, parentId);
         if (!parent_.get()) throw CaptureError{"parent-open"};
-        if (!stopEvent() || !events_->frame.get() || !gpuDone_.get()) throw CaptureError{"event-create"};
+        if (!stopEvent() || !events_->frame.get() || !gpuDone_.get() || !updateEvent_.get()) throw CaptureError{"event-create"};
     }
 
-    ~MonitorCapture() {
+    void closeSource() {
         try { if (pool_ && frameSubscribed_) pool_.FrameArrived(frameToken_); } catch (...) {}
         try { if (item_ && closeSubscribed_) item_.Closed(closeToken_); } catch (...) {}
         try { if (session_) session_.Close(); } catch (...) {}
         try { if (pool_) pool_.Close(); } catch (...) {}
+        frameSubscribed_ = closeSubscribed_ = false;
+        session_ = nullptr;
+        pool_ = nullptr;
+        item_ = nullptr;
+    }
+
+    ~MonitorCapture() {
+        closeSource();
         for (auto& slot : slots_) {
             if (slot.parentHandle) {
                 Handle duplicate;
@@ -388,13 +411,39 @@ public:
 
     void run() {
         setup();
-        session_.StartCapture();
-        char ready[224]{};
+        if (options_.waitForStart) {
+            // Prepare the GPU during negotiation, but capture only after route validation.
+            std::array<HANDLE, 3> signals{stopEvent(), parent_.get(), start_.get()};
+            if (!options_.hdrBitrate && !emit("{\"type\":\"prepared\"}\n")) return;
+            const DWORD timeout = options_.hdrBitrate ? 32000 : 60000;
+            if (!start_.get() || WaitForMultipleObjects(3, signals.data(), FALSE, timeout) != WAIT_OBJECT_0 + 2) return;
+            {
+                // Topology and SDR/HDR mode may have changed while the controller was idle.
+                bool hdr = false;
+                unsigned bits = 0;
+                MONITORINFO current{};
+                current.cbSize = sizeof(current);
+                if (MonitorFromPoint({options_.monitorX, options_.monitorY}, MONITOR_DEFAULTTONULL) != monitor_ ||
+                    !GetMonitorInfoW(monitor_, &current) || !EqualRect(&current.rcMonitor, &bounds_)) {
+                    throw CaptureError{"display-changed"};
+                }
+                findMonitorAdapter(monitor_, hdr, bits);
+                if (hdr != hdrDisplay_ || bits != bitsPerColor_) throw CaptureError{"display-changed"};
+            }
+        }
+        if (!startDuplication()) session_.StartCapture();
+        char ready[256]{};
         snprintf(ready, sizeof(ready),
-                 "{\"type\":\"ready\",\"x\":%ld,\"y\":%ld,\"width\":%d,\"height\":%d,\"hdrDisplay\":%s,\"bitsPerColor\":%u,\"hdrWidth\":%d,\"hdrHeight\":%d,\"readback\":%s}\n",
+                 "{\"type\":\"ready\",\"x\":%ld,\"y\":%ld,\"width\":%d,\"height\":%d,\"hdrDisplay\":%s,\"bitsPerColor\":%u,\"hdrWidth\":%d,\"hdrHeight\":%d,\"readback\":%s,\"dxgi\":%s,\"nvenc\":%s,\"mftTexture\":%s}\n",
                  bounds_.left, bounds_.top, size_.Width, size_.Height,
-                 hdrDisplay_ ? "true" : "false", bitsPerColor_, hdrSize_.Width, hdrSize_.Height, readbackEnabled_ ? "true" : "false");
+                 hdrDisplay_ ? "true" : "false", bitsPerColor_, hdrSize_.Width, hdrSize_.Height, readbackEnabled_ ? "true" : "false",
+                 duplication_ ? "true" : "false", nvEncoder_ ? "true" : "false", textureEncoder_ ? "true" : "false");
         if (!emit(ready)) return;
+        // Native video uses the independent cursor channel of the main track.
+        if (options_.hdrBitrate) {
+            runFrames();
+            return;
+        }
         std::thread cursor([this]() { runCursor(); });
         try {
             runFrames();
@@ -408,16 +457,123 @@ public:
         if (events_->itemClosed) throw CaptureError{"capture-closed"};
     }
 
+    struct VideoUpdate {
+        int x, y;
+        unsigned height, fps, bitrate;
+        uint64_t revision;
+    };
+
+    void updateVideo(const VideoUpdate& value) {
+        if (value.height != 720 && value.height != 1080 && value.height != 1440 && value.height != 2160) return;
+        if (!value.fps || value.fps > 144 || value.bitrate < 500000 || value.bitrate > 80000000) return;
+        std::lock_guard<std::mutex> lock(updateLock_);
+        pendingUpdate_ = value;
+        SetEvent(updateEvent_.get());
+    }
+
+    // Preparation creates an item only. The host must commit the exact monitor
+    // before a WGC session is started, even on a previously visited display.
+    static GraphicsCaptureItem createItem(HMONITOR monitor) {
+        GraphicsCaptureItem item{nullptr};
+        auto factory = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        check_hresult(factory->CreateForMonitor(monitor, guid_of<GraphicsCaptureItem>(), put_abi(item)));
+        return item;
+    }
+
+    void prepareDisplay(int x, int y) {
+        if (!options_.readback) return;
+        std::lock_guard<std::mutex> lock(updateLock_);
+        preparePoint_ = POINT{x, y};
+        SetEvent(updateEvent_.get());
+    }
+
+    void prepareItem(POINT point) {
+        const auto monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+        if (!monitor || monitor == monitor_ || monitor == previousMonitor_ || monitor == preparingMonitor_) return;
+        if (preparing_.valid() && preparing_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+        preparingMonitor_ = monitor;
+        preparing_ = std::async(std::launch::async, [monitor] {
+            init_apartment(apartment_type::multi_threaded);
+            GraphicsCaptureItem result{nullptr};
+            try { result = createItem(monitor); } catch (const hresult_error&) {}
+            uninit_apartment();
+            return result;
+        });
+    }
+
+    void applyVideoUpdate() {
+        std::optional<VideoUpdate> update;
+        std::optional<POINT> prepare;
+        {
+            std::lock_guard<std::mutex> lock(updateLock_);
+            update.swap(pendingUpdate_);
+            prepare.swap(preparePoint_);
+        }
+        if (!nvEncoder_) return;
+        if (prepare && !update) prepareItem(*prepare);
+        if (!update) return;
+        const auto& v = *update;
+        const bool switched = options_.monitorX != v.x || options_.monitorY != v.y;
+        const bool changed = switched || options_.hdrHeight != v.height || options_.maxFps != v.fps;
+        options_.monitorX = v.x;
+        options_.monitorY = v.y;
+        options_.hdrHeight = v.height;
+        options_.maxFps = v.fps;
+        currentBitrate_ = v.bitrate;
+        setFrameRate(v.fps);
+        if (switched) {
+            auto lastItem = item_;
+            const auto lastMonitor = monitor_;
+            closeSource();
+            hdrToSdr_ = HdrToSdr{};
+            toneMappedView_ = nullptr;
+            toneMapped_ = nullptr;
+            haveEncoderSource_ = false;
+            framePacer_ = {};
+            setup();
+            previousItem_ = std::move(lastItem);
+            previousMonitor_ = lastMonitor;
+            session_.StartCapture();
+        } else {
+            hdrSize_ = encodedSize(v.height);
+            configureNvEncoder();
+        }
+        if (changed || revision_ != v.revision) requestKeyframe();
+        revision_ = v.revision;
+    }
+
     void runFrames() {
-        std::array<HANDLE, 3> events{stopEvent(), parent_.get(), events_->frame.get()};
+        // A static desktop may produce a single frame before the sender is attached.
+        auto wgcDeadline = std::chrono::steady_clock::time_point{};
+        const auto start = std::chrono::steady_clock::now();
+        const auto startupUntil = start + std::chrono::milliseconds(650);
+        std::array<HANDLE, 4> events{stopEvent(), parent_.get(), updateEvent_.get(), events_->frame.get()};
         while (true) {
-            const DWORD pollInterval = hdrEncoder_ && hdrEncoder_->pending() ? 3 : 50;
+            // A prepared texture can arrive before WebRTC attaches the sender. Keep
+            // feeding the latest desktop at stream cadence for the first few frames.
+            const bool starting = options_.waitForStart && !readbackEnabled_ && sequence_ &&
+                std::chrono::steady_clock::now() - start < std::chrono::milliseconds(250);
+            const auto fps = std::min(60u, maxFps_.load(std::memory_order_relaxed));
+            const auto cadence = std::chrono::microseconds(1'000'000 / fps);
+            DWORD pollInterval = hdrEncoder_ && hdrEncoder_->pending() ? 3 : 50;
+            if (duplication_) pollInterval = 0;
+            else if (starting) pollInterval = std::min<DWORD>(50, (1000 + fps - 1) / fps);
             switch (WaitForMultipleObjects(static_cast<DWORD>(events.size()), events.data(), FALSE, pollInterval)) {
                 case WAIT_OBJECT_0:
                 case WAIT_OBJECT_0 + 1:
                     return;
                 case WAIT_OBJECT_0 + 2:
-                    publishLatestFrame();
+                    applyVideoUpdate();
+                    break;
+                case WAIT_OBJECT_0 + 3:
+                    if (!duplication_) {
+                        const auto previous = sequence_;
+                        publishLatestFrame();
+                        if (wgcDeadline != std::chrono::steady_clock::time_point{} && sequence_ != previous) {
+                            wgcDeadline = {};
+                            if (!emit("{\"type\":\"wgc-active\"}\n")) return;
+                        }
+                    }
                     break;
                 case WAIT_TIMEOUT:
                     break;
@@ -425,21 +581,38 @@ public:
                     check_hresult(HRESULT_FROM_WIN32(GetLastError()));
                     throw CaptureError{"wait"};
             }
-            if (hdrEncoder_) {
+            if (duplication_ && (!preferDuplication_.load() || !readDuplicate(starting))) {
+                duplication_ = nullptr;
+                session_.StartCapture();
+                wgcDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            }
+            // Do not replay stale duplication frames while waiting for WGC.
+            if (wgcDeadline != std::chrono::steady_clock::time_point{}) {
+                if (std::chrono::steady_clock::now() >= wgcDeadline) throw CaptureError{"wgc-timeout"};
+                continue;
+            }
+            if (hdrEncoder_ || nvEncoder_) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= nextHdrCheck_) {
                     bool stillHdr = false;
                     unsigned bits = 0;
                     findMonitorAdapter(monitor_, stillHdr, bits);
-                    if (!stillHdr) throw CaptureError{"source-sdr"};
+                    if (stillHdr != hdrDisplay_) throw CaptureError{"display-changed"};
                     nextHdrCheck_ = now + std::chrono::seconds(1);
                 }
-                publishHdrOutput();
+                if (hdrEncoder_) publishHdrOutput();
             }
-            if (sequence_ > 0 && std::chrono::steady_clock::now() - lastPublishedAt_ >= IdleFrameInterval) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto idleInterval = !options_.hdrBitrate && options_.waitForStart && now < startupUntil
+                ? std::chrono::milliseconds(50) : IdleFrameInterval;
+            if (sequence_ > 0 && ((nvEncoder_ && haveEncoderSource_ && keyframeRequested_.load()) ||
+                now - lastPublishedAt_ >= (starting ? cadence : idleInterval))) {
                 publishIdleFrame();
-            } else if (hdrEncoder_ && !sequence_ && lastHdrInputUs_ &&
-                std::chrono::steady_clock::now() - lastHdrInputAt_ >= std::chrono::milliseconds(50)) {
+            } else if (hdrEncoder_ && !sequence_ && haveEncoderSource_ &&
+                now - lastHdrInputAt_ >= std::chrono::milliseconds(50)) {
+                // The first WGC frame may arrive before the asynchronous MFT
+                // grants an input credit. Reuse its converted surface on an idle screen.
+                if (now - start > std::chrono::seconds(4)) throw CaptureError{"encoder-start-timeout"};
                 publishIdleFrame();
             }
         }
@@ -468,9 +641,33 @@ public:
         if (fps >= 1 && fps <= 144) maxFps_.store(fps, std::memory_order_relaxed);
     }
 
-    void requestKeyframe() { keyframeRequested_.store(true); }
+    void startCapture(bool dxgi) {
+        preferDuplication_.store(dxgi);
+        SetEvent(start_.get());
+    }
+    void useWindowCapture() { preferDuplication_.store(false); }
+    SizeInt32 encodedSize(unsigned height) const {
+        const auto landscape = size_.Width >= size_.Height;
+        const auto shortSide = height;
+        const auto longSide = shortSide * 16 / 9;
+        const auto scale = std::max({1.0, static_cast<double>(size_.Width) / (landscape ? longSide : shortSide),
+                           static_cast<double>(size_.Height) / (landscape ? shortSide : longSide)});
+        return {static_cast<int>(size_.Width / scale) & ~1, static_cast<int>(size_.Height / scale) & ~1};
+    }
+    void requestKeyframe() {
+        keyframeRequested_.store(true);
+        SetEvent(updateEvent_.get());
+    }
 
     void acknowledge(size_t slot, int64_t sequence) {
+        if (options_.hdrBitrate && slot == 0 && sequence > 0) {
+            // Ordered pipe acknowledgements release compressed units cumulatively.
+            if (sequence <= encodedSent_.load() && sequence > encodedAck_.load()) {
+                encodedAck_.store(sequence);
+                if (keyframeRequested_.load()) SetEvent(updateEvent_.get());
+            }
+            return;
+        }
         if (readbackEnabled_) {
             auto expected = sequence;
             if (slot == 0) pendingReadback_.compare_exchange_strong(expected, 0);
@@ -484,8 +681,23 @@ public:
 private:
     static DWORD getParentProcessId();
 
+    void configureNvEncoder() {
+        if (nvEncoder_) {
+            try {
+                nvEncoder_->reconfigure(device_.get(), size_.Width, size_.Height, hdrSize_.Width,
+                    hdrSize_.Height, options_.maxFps, currentBitrate_);
+                return;
+            } catch (const hresult_error&) {
+                // Orientation changes can exceed the original NVENC session's bounds.
+                nvEncoder_.reset();
+            }
+        }
+        nvEncoder_ = std::make_unique<NvEncoder>(device_.get(), size_.Width, size_.Height,
+            hdrSize_.Width, hdrSize_.Height, options_.maxFps, currentBitrate_, !options_.avc);
+    }
+
     void setup() {
-        if (!GraphicsCaptureSession::IsSupported()) throw CaptureError{"wgc-unavailable"};
+        if (!device_ && !GraphicsCaptureSession::IsSupported()) throw CaptureError{"wgc-unavailable"};
         HMONITOR monitor = MonitorFromPoint({options_.monitorX, options_.monitorY}, MONITOR_DEFAULTTONULL);
         if (!monitor) throw CaptureError{"monitor-not-found"};
         MONITORINFO monitorInfo{};
@@ -493,9 +705,20 @@ private:
         check_bool(GetMonitorInfoW(monitor, &monitorInfo));
         bounds_ = monitorInfo.rcMonitor;
         monitor_ = monitor;
-        initializeCursorShapes();
-        auto factory = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-        check_hresult(factory->CreateForMonitor(monitor, guid_of<GraphicsCaptureItem>(), put_abi(item_)));
+        if (!options_.hdrBitrate) initializeCursorShapes();
+        if (previousMonitor_ == monitor) item_ = std::move(previousItem_);
+        else if (preparingMonitor_ == monitor && preparing_.valid()) {
+            preparingMonitor_ = nullptr;
+            item_ = preparing_.get();
+        }
+        if (item_) {
+            try {
+                const auto cached = item_.Size();
+                if (cached.Width != bounds_.right - bounds_.left || cached.Height != bounds_.bottom - bounds_.top)
+                    item_ = nullptr;
+            } catch (const hresult_error&) { item_ = nullptr; }
+        }
+        if (!item_) item_ = createItem(monitor);
         size_ = item_.Size();
         if (size_.Width <= 0 || size_.Height <= 0 || size_.Width > 8192 || size_.Height > 8192) {
             throw CaptureError{"unsupported-size"};
@@ -505,38 +728,50 @@ private:
         if (options_.hdrReadback && !hdrDisplay_) throw CaptureError{"source-sdr"};
         readbackEnabled_ = options_.readback || (options_.readbackOnHdr && hdrDisplay_ &&
             size_.Width % 2 == 0 && size_.Height % 2 == 0);
-        // Create the WGC D3D11 device on the default hardware adapter first so shared NT textures
-        // match Electron's GPU on hybrid-GPU laptops even when capturing a monitor on the secondary GPU.
-        HRESULT deviceResult = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                                 nullptr, 0, D3D11_SDK_VERSION, device_.put(), nullptr, context_.put());
-        if (FAILED(deviceResult)) {
-            check_hresult(D3D11CreateDevice(monitorAdapter.get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-                                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                            nullptr, 0, D3D11_SDK_VERSION, device_.put(), nullptr, context_.put()));
+        if (!device_) {
+            // Create the WGC D3D11 device on the default hardware adapter first so shared NT textures
+            // match Electron's GPU on hybrid-GPU laptops even when capturing a monitor on the secondary GPU.
+            HRESULT deviceResult = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                                     nullptr, 0, D3D11_SDK_VERSION, device_.put(), nullptr, context_.put());
+            if (FAILED(deviceResult)) {
+                check_hresult(D3D11CreateDevice(monitorAdapter.get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                                nullptr, 0, D3D11_SDK_VERSION, device_.put(), nullptr, context_.put()));
+            }
+            context4_ = context_.as<ID3D11DeviceContext4>();
+            check_hresult(device_.as<ID3D11Device5>()->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), fence_.put_void()));
         }
-        context4_ = context_.as<ID3D11DeviceContext4>();
-        check_hresult(device_.as<ID3D11Device5>()->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), fence_.put_void()));
         if (hdrDisplay_ && !options_.hdrReadback) {
             hdrToSdr_.initialize(device_.get(), static_cast<UINT>(size_.Width), static_cast<UINT>(size_.Height),
                                 monitorSdrWhiteScale(monitor));
         }
         if (readbackEnabled_) {
             if (size_.Width % 2 || size_.Height % 2) throw CaptureError{"readback-size"};
-            if (options_.hdrReadback) {
-                const auto landscape = size_.Width >= size_.Height;
-                const auto shortSide = options_.hdrHeight;
-                const auto longSide = shortSide * 16 / 9;
-                const auto scale = std::max({1.0, static_cast<double>(size_.Width) / (landscape ? longSide : shortSide),
-                                                   static_cast<double>(size_.Height) / (landscape ? shortSide : longSide)});
-                hdrSize_ = {static_cast<int>(size_.Width / scale) & ~1, static_cast<int>(size_.Height / scale) & ~1};
+            if (options_.hdrReadback || options_.avc) {
+                hdrSize_ = encodedSize(options_.hdrHeight);
                 if (hdrSize_.Width < 2 || hdrSize_.Height < 2) throw CaptureError{"readback-size"};
             }
-            const auto output = options_.hdrReadback ? hdrSize_ : size_;
-            readback_.initialize(device_.get(), size_.Width, size_.Height, output.Width, output.Height, options_.hdrReadback);
+            const auto output = (options_.hdrReadback || options_.avc) ? hdrSize_ : size_;
             if (options_.hdrBitrate) {
                 try {
-                    hdrEncoder_ = std::make_unique<HdrEncoder>(output.Width, output.Height, options_.maxFps, options_.hdrBitrate);
+                    configureNvEncoder();
+                } catch (const hresult_error&) {
+                    try {
+                        hdrEncoder_ = std::make_unique<HdrEncoder>(device_.get(), size_.Width, size_.Height,
+                            output.Width, output.Height, options_.maxFps, currentBitrate_, !options_.avc);
+                        textureEncoder_ = true;
+                    } catch (const hresult_error&) {
+                        if (options_.avc) throw CaptureError{"avc-unavailable"};
+                    }
+                }
+            }
+            if (!nvEncoder_ && !textureEncoder_) {
+                readback_.initialize(device_.get(), size_.Width, size_.Height, output.Width, output.Height, options_.hdrReadback);
+            }
+            if (options_.hdrBitrate && !nvEncoder_ && !textureEncoder_) {
+                try {
+                    hdrEncoder_ = std::make_unique<HdrEncoder>(output.Width, output.Height, options_.maxFps, currentBitrate_);
                 } catch (const hresult_error&) {
                     throw CaptureError{"hdr-encoder-unavailable"};
                 }
@@ -559,6 +794,12 @@ private:
         const auto format = hdrDisplay_ ? DirectXPixelFormat::R16G16B16A16Float : DirectXPixelFormat::B8G8R8A8UIntNormalized;
         pool_ = Direct3D11CaptureFramePool::CreateFreeThreaded(graphicsDevice, format, 2, size_);
         session_ = pool_.CreateCaptureSession(item_);
+        if (options_.hdrBitrate) {
+            if (auto frequency = session_.try_as<IGraphicsCaptureSession5>()) {
+                try { frequency.MinUpdateInterval(std::chrono::milliseconds(0)); }
+                catch (const hresult_error&) { /* Older drivers retain the compositor cadence. */ }
+            }
+        }
         auto cursorControl = session_.try_as<IGraphicsCaptureSession2>();
         if (!cursorControl) throw CaptureError{"cursorless-unavailable"};
         cursorControl.IsCursorCaptureEnabled(false);
@@ -740,6 +981,63 @@ private:
                                    DUPLICATE_SAME_ACCESS));
     }
 
+    // DuplicateOutput starts acquiring desktop content. Only call it after the
+    // authorized start command, and only on the adapter that owns our textures.
+    bool startDuplication() {
+        if (!preferDuplication_.load() || hdrDisplay_ || readbackEnabled_) return false;
+        com_ptr<IDXGIAdapter> adapter;
+        if (FAILED(device_.as<IDXGIDevice>()->GetAdapter(adapter.put()))) return false;
+        for (UINT i = 0; ; ++i) {
+            com_ptr<IDXGIOutput> output;
+            if (FAILED(adapter->EnumOutputs(i, output.put()))) return false;
+            DXGI_OUTPUT_DESC desc{};
+            if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor_) continue;
+            if (desc.Rotation != DXGI_MODE_ROTATION_IDENTITY || !EqualRect(&desc.DesktopCoordinates, &bounds_)) return false;
+            const auto source = output.try_as<IDXGIOutput1>();
+            return source && SUCCEEDED(source->DuplicateOutput(device_.get(), duplication_.put()));
+        }
+    }
+
+    bool readDuplicate(bool starting) {
+        // Pace before acquiring so a change followed by a static desktop is not dropped.
+        const auto fps = maxFps_.load(std::memory_order_relaxed);
+        const auto interval = std::chrono::microseconds(1'000'000 / fps);
+        const auto remaining = lastPublishedAt_ + interval - std::chrono::steady_clock::now();
+        if (sequence_ && remaining > std::chrono::milliseconds(1)) {
+            const auto delay = starting ? std::chrono::ceil<std::chrono::milliseconds>(remaining).count()
+                                        : std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count();
+            if (WaitForSingleObject(stopEvent(), static_cast<DWORD>(delay)) != WAIT_TIMEOUT) return true;
+        }
+        DXGI_OUTDUPL_FRAME_INFO info{};
+        com_ptr<IDXGIResource> resource;
+        const auto result = duplication_->AcquireNextFrame(starting ? 1 : 25, &info, resource.put());
+        if (result == DXGI_ERROR_WAIT_TIMEOUT) return sequence_ > 0;
+        if (FAILED(result)) return false;
+        // Keep the duplication frame owned until the GPU copy fence completes.
+        struct FrameLease {
+            IDXGIOutputDuplication* output;
+            ~FrameLease() { output->ReleaseFrame(); }
+        } lease{duplication_.get()};
+        // The first notification can be pointer-only, before the initial desktop present.
+        if (!info.LastPresentTime.QuadPart) return sequence_ > 0 || ++initialPointerEvents_ <= 2;
+        auto texture = resource.try_as<ID3D11Texture2D>();
+        if (!texture) return false;
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (desc.Width != static_cast<UINT>(size_.Width) || desc.Height != static_cast<UINT>(size_.Height) ||
+            desc.Format != TextureFormat) return false;
+        const auto timestamp = clockUs();
+        if (timestamp > lastTimestampUs_) publishFrame(texture.get(), timestamp, true);
+        return true;
+    }
+
+    bool outputBusy() const {
+        // At 144 Hz waiting for an ACK after each frame loses the next WGC
+        // notification. Allow one unit in transit and one being encoded.
+        if (options_.hdrBitrate) return sequence_ - encodedAck_.load() >= 2;
+        return pendingReadback_.load() != 0;
+    }
+
     void publishLatestFrame() {
         Direct3D11CaptureFrame latest{nullptr};
         // The WGC pool has two slots. Copy only the newest available frame without building a FIFO.
@@ -749,7 +1047,7 @@ private:
             latest = std::move(next);
         }
         if (!latest) return;
-        if (readbackEnabled_ && pendingReadback_.load() != 0) return;
+        if (readbackEnabled_ && outputBusy()) return;
         auto size = latest.ContentSize();
         if (size.Width != size_.Width || size.Height != size_.Height) throw CaptureError{"display-resized"};
         const int64_t timestampUs = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -771,27 +1069,39 @@ private:
         if (published) framePacer_.published(timestampUs, fps);
     }
 
-    void publishIdleFrame() {
+    static int64_t clockUs() {
         LARGE_INTEGER frequency{}, counter{};
         if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&counter)) throw CaptureError{"capture-clock"};
         const auto seconds = counter.QuadPart / frequency.QuadPart;
         const auto remainder = counter.QuadPart % frequency.QuadPart;
-        const auto timestampUs = seconds * 1'000'000 + remainder * 1'000'000 / frequency.QuadPart;
+        return seconds * 1'000'000 + remainder * 1'000'000 / frequency.QuadPart;
+    }
+
+    void publishIdleFrame() {
+        const auto timestampUs = clockUs();
         if (timestampUs <= lastTimestampUs_ || timestampUs > MaxJsInteger) return;
         if (readbackEnabled_) publishReadback(nullptr, timestampUs);
         else publishFrame(slots_[lastSlot_].texture.get(), timestampUs, false);
     }
 
     bool publishReadback(ID3D11Texture2D* source, int64_t timestampUs) {
-        if (pendingReadback_.load() != 0) return false;
+        if (outputBusy()) return false;
         if (source) {
             if (hdrDisplay_ && !options_.hdrReadback) {
                 hdrToSdr_.convert(context_.get(), source, toneMappedView_.get());
                 source = toneMapped_.get();
             }
-            readback_.copy(context_.get(), source);
+            if (!nvEncoder_ && !textureEncoder_) readback_.copy(context_.get(), source);
+        }
+        if (nvEncoder_) {
+            if (source) haveEncoderSource_ = true;
+            if (!haveEncoderSource_) return false;
+            auto bytes = nvEncoder_->encode(context_.get(), source, timestampUs, keyframeRequested_.exchange(false));
+            publishEncoded({timestampUs, std::move(bytes)});
+            return true;
         }
         if (hdrEncoder_) {
+            if (source) haveEncoderSource_ = true;
             if (timestampUs <= lastHdrInputUs_) return false;
             const auto now = std::chrono::steady_clock::now();
             const bool hadPendingInput = hdrEncoder_->pending();
@@ -799,7 +1109,9 @@ private:
                 throw CaptureError{"hdr-encoder-timeout"};
             }
             const auto keyframe = keyframeRequested_.exchange(false);
-            if (!hdrEncoder_->submit(readback_.pixels(), timestampUs, keyframe)) {
+            const bool submitted = textureEncoder_ ? hdrEncoder_->submitTexture(context_.get(), source, timestampUs, keyframe) :
+                hdrEncoder_->submit(readback_.pixels(), timestampUs, keyframe);
+            if (!submitted) {
                 if (keyframe) keyframeRequested_.store(true);
                 return false;
             }
@@ -822,20 +1134,24 @@ private:
     }
 
     void publishHdrOutput() {
-        if (!hdrEncoder_->pending() || pendingReadback_.load() != 0) return;
+        if (!hdrEncoder_->pending() || outputBusy()) return;
         auto unit = hdrEncoder_->read();
-        if (unit.bytes.empty()) return;
-        if (unit.timestampUs <= lastTimestampUs_ || unit.bytes.size() > 4 * 1024 * 1024) {
+        if (!unit.bytes.empty()) publishEncoded(std::move(unit));
+    }
+
+    void publishEncoded(HdrAccessUnit unit) {
+        if (unit.timestampUs <= lastTimestampUs_ || unit.bytes.empty() || unit.bytes.size() > 4 * 1024 * 1024) {
             throw CaptureError{"hdr-encoder-output"};
         }
         if (++sequence_ > MaxJsInteger) throw CaptureError{"sequence-overflow"};
-        pendingReadback_.store(sequence_);
+        encodedSent_.store(sequence_);
         lastTimestampUs_ = unit.timestampUs;
         lastHdrOutputAt_ = lastPublishedAt_ = std::chrono::steady_clock::now();
         char message[192]{};
         snprintf(message, sizeof(message),
-                 "{\"type\":\"hevc\",\"sequence\":%lld,\"timestampUs\":%lld,\"bytes\":%zu}\n",
-                 static_cast<long long>(sequence_), static_cast<long long>(unit.timestampUs), unit.bytes.size());
+                 "{\"type\":\"%s\",\"sequence\":%lld,\"timestampUs\":%lld,\"bytes\":%zu,\"revision\":%llu}\n",
+                 options_.avc ? "h264" : "hevc", static_cast<long long>(sequence_), static_cast<long long>(unit.timestampUs), unit.bytes.size(),
+                 static_cast<unsigned long long>(revision_));
         if (!emit(message, unit.bytes.data(), unit.bytes.size())) stop();
     }
 
@@ -894,16 +1210,34 @@ private:
     }
 
     Options options_;
+    unsigned currentBitrate_ = options_.hdrBitrate;
     std::atomic<bool> readbackEnabled_{false};
     std::atomic<unsigned> maxFps_;
     FramePacer framePacer_;
     Handle parent_;
     std::shared_ptr<CaptureEvents> events_ = std::make_shared<CaptureEvents>();
+    std::atomic<bool> preferDuplication_{false};
+    com_ptr<IDXGIOutputDuplication> duplication_;
+    unsigned initialPointerEvents_ = 0;
+    Handle start_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     Handle gpuDone_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::array<Slot, FrameSlots> slots_;
     std::mutex slotLock_;
     std::atomic<int64_t> pendingReadback_{0};
+    std::atomic<int64_t> encodedSent_{0}, encodedAck_{0};
     YuvReadback readback_;
+    std::unique_ptr<NvEncoder> nvEncoder_;
+    Handle updateEvent_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+    std::mutex updateLock_;
+    std::optional<VideoUpdate> pendingUpdate_;
+    std::optional<POINT> preparePoint_;
+    std::future<GraphicsCaptureItem> preparing_;
+    HMONITOR preparingMonitor_ = nullptr;
+    HMONITOR previousMonitor_ = nullptr;
+    GraphicsCaptureItem previousItem_{nullptr};
+    uint64_t revision_ = 0;
+    bool haveEncoderSource_ = false;
+    bool textureEncoder_ = false;
     std::unique_ptr<HdrEncoder> hdrEncoder_;
     std::atomic<bool> keyframeRequested_{false};
     int64_t lastHdrInputUs_ = 0;
@@ -965,8 +1299,30 @@ void handleLine(MonitorCapture& capture, std::string_view line) {
         capture.stop();
         return;
     }
+    if (line == "start" || line == "start-dxgi") {
+        capture.startCapture(line == "start-dxgi");
+        return;
+    }
+    if (line == "use-wgc") {
+        capture.useWindowCapture();
+        return;
+    }
     if (line == "keyframe") {
         capture.requestKeyframe();
+        return;
+    }
+    if (line.substr(0, 8) == "prepare ") {
+        std::istringstream fields{std::string(line.substr(8))};
+        int x, y;
+        if (fields >> x >> y) capture.prepareDisplay(x, y);
+        return;
+    }
+    if (line.substr(0, 7) == "encode ") {
+        MonitorCapture::VideoUpdate update{};
+        std::istringstream fields{std::string(line.substr(7))};
+        if (fields >> update.x >> update.y >> update.height >> update.fps >> update.bitrate >> update.revision) {
+            capture.updateVideo(update);
+        }
         return;
     }
     if (line.substr(0, 4) == "fps ") {
@@ -997,7 +1353,7 @@ void readCommands(MonitorCapture& capture) {
         DWORD available = 0;
         if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr)) break;
         if (!available) {
-            WaitForSingleObject(capture.stopEvent(), 5);
+            WaitForSingleObject(capture.stopEvent(), 1);
             continue;
         }
         DWORD read = 0;

@@ -11,7 +11,9 @@ public:
     void published(int64_t timestampUs, unsigned fps) {
         // Measure timestamps in fps-scaled microseconds so fractional periods do not drift.
         const int64_t tick = timestampUs * fps;
-        if (fps != fps_ || tick - nextTick_ >= Period) nextTick_ = tick + Period;
+        // Preserve phase across brief compositor stalls. Only new frames are
+        // accepted, and longer pauses reset the clock instead of building debt.
+        if (fps != fps_ || tick - nextTick_ >= 3 * Period) nextTick_ = tick + Period;
         else nextTick_ += Period;
         fps_ = fps;
     }

@@ -39,7 +39,7 @@ sudo -u uu-signal /usr/local/lib/uu-remote/uu-signal invite -owner my-devices -t
 
 ## 更新客户端
 
-Windows 窗口右上角和 Android「我的设备」旁有「检查更新」。发现 GitHub 正式发行的新版本后，点「下载并更新」。应用会校验安装包的 SHA-256。Windows 把新版解压到本机应用数据目录并重启，Android 交给系统安装器确认。Android 首次可能需要允许 Own Remote 安装应用，升级沿用现有设备资料并要求相同的 APK 签名。Windows 手动创建的快捷方式仍指向创建时的可执行文件，可以从新版重新创建。
+Windows 窗口右上角和 Android「我的设备」旁有「检查更新」。发现 GitHub 正式发行的新版本后，点「下载并更新」。应用会校验安装包的 SHA-256。从 Windows 1.0.14 起，更新器在当前便携版目录内替换程序并重启，原有快捷方式可继续使用，Android 交给系统安装器确认。Android 首次可能需要允许 Own Remote 安装应用，升级沿用现有设备资料并要求相同的 APK 签名。从 Windows 1.0.13 或更早版本首次升级时，请退出托盘程序，将 ZIP 内层文件夹中的内容复制到原目录并覆盖同名文件。旧版内置更新器会另建目录。
 
 ## 按平台阅读
 

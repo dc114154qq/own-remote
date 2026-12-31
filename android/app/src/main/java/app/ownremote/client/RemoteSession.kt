@@ -119,6 +119,7 @@ internal class RemoteSession(
     private val onSecureDesktopState: (Boolean) -> Unit = {},
     private val onAuthorizationRevoked: () -> Unit = {},
     preparedOffer: PreparedDesktopOffer? = null,
+    private val retryWithoutLogin: () -> Unit = {},
     private val allowRelayFallback: Boolean = false,
     private val hdrSurface: HdrViewerSurface? = null,
     private val hdrDecoderName: () -> String? = { null },
@@ -140,11 +141,14 @@ internal class RemoteSession(
     private val main = Handler(Looper.getMainLooper())
     private var hdrQuality: VideoQuality? = null
     private var hdrRequest: String? = null
+    private var hdrSourcePaused = false
     private var hdrViewer: HdrViewerConnection? = null
     private var offeredStartupHdr: String? = null
     private var pendingStartupHdrOffer: JSONObject? = null
     private val hdrDeadline = Runnable { closeHdrViewer("HDR 连接超时") }
     private val hdrStartupDeadline = Runnable { closeHdrViewer("未收到首个 HDR 画面") }
+    private var hostPair = false
+    private var hdrWaitingForRoute = false
     private val restartHdrViewer = Runnable { requestHdrViewer() }
     private val moveIntervalMillis = pointerMoveInterval(pointerRefreshHz)
     private val requested = when {
@@ -327,7 +331,9 @@ internal class RemoteSession(
             refreshAndroidShareAudio()
         }
     private val observer = ConnectionObserver()
-    private var firstOffer = preparedOffer?.description
+    // WebRTC freezes the pool size once the first local description has been set.
+    private val candidatePoolSize = if (preparedOffer == null) 0 else 1
+    private val deviceLogin = preparedOffer?.credentials()
     private val connection = preparedOffer?.bind(observer) ?: factory.createPeerConnection(directPeerConfiguration(origin), observer)
         ?: error("无法创建 WebRTC 连接")
     private val inputChannel: DataChannel?
@@ -469,7 +475,7 @@ internal class RemoteSession(
     }
 
     init {
-        inputChannel = if (dataOnly) null else watchInputChannel(preparedOffer?.input ?: connection.createDesktopInput(lowLatency))
+        inputChannel = if (dataOnly) null else watchInputChannel(connection.createDesktopInput(lowLatency))
         clipboardImages = if (!dataOnly && requestedPermissions.clipboard) {
             connection.createDataChannel("clipboard-images", DataChannel.Init())?.let { channel ->
                 ClipboardImages(context, channel, {
@@ -548,6 +554,15 @@ internal class RemoteSession(
                             }
                             "quality-result" -> receiveQualityResult(message)
                             "hdr-media-offer" -> receiveHdrOffer(message)
+                            "hdr-media-sdr" -> if (hdrRequest != null && message.opt("request") == hdrRequest &&
+                                message.opt("display") == lastInputDisplay && hdrRouteReady()) {
+                                hdrSourcePaused = true
+                                main.removeCallbacks(hdrDeadline)
+                                main.removeCallbacks(hdrStartupDeadline)
+                                hdrViewer?.pauseOnSdr()
+                                hdrSurface?.switchingSource()
+                                onHdrStatus("当前显示器为 SDR，切回 HDR 屏后自动恢复")
+                            }
                             "hdr-media-ended" -> if (hdrRequest != null && message.opt("request") == hdrRequest) {
                                 closeHdrViewer("当前显示器或连接无法提供 HDR", notify = false)
                             }
@@ -618,9 +633,7 @@ internal class RemoteSession(
             main.postDelayed(directDeadline, directTimeoutMillis)
         }
         recoveryExpiresAt?.let { main.postDelayed(reconnectDeadline, (it - SystemClock.elapsedRealtime()).coerceAtLeast(0)) }
-        val prepared = firstOffer
-        firstOffer = null
-        makeOffer(false, prepared)
+        makeOffer(false)
     }
 
     fun receive(from: String, message: JSONObject) {
@@ -639,6 +652,11 @@ internal class RemoteSession(
                 "answer" -> applyAnswer(body)
                 "candidate" -> acceptCandidate(body)
                 "close" -> {
+                    if (!answered && deviceLogin != null && body.opt("reason") == "login-expired") {
+                        close(notifyPeer = false, reason = "正在重新建立直连")
+                        retryWithoutLogin()
+                        return
+                    }
                     if (body.opt("reason") == "authorization-revoked") {
                         onAuthorizationRevoked()
                         close(notifyPeer = false, reason = "被控设备已撤销授权。请重新配对。")
@@ -775,7 +793,7 @@ internal class RemoteSession(
     private fun routeAllowed() = directPathVerified
 
     fun waitingForVideoText(): String? = if (!routeAllowed()) null else
-        if (hdrSurface?.waitingForFirstFrame == true) "正在等待首个 HDR 画面…"
+        if (hdrSurface?.waitingForFirstFrame == true) "正在等待首个视频帧…"
         else if (usingRelay) "服务器中继已建立，正在等待画面…" else "UDP 直连已建立，正在等待画面…"
 
     private fun canShareViewingInk(): Boolean = channelReady() && sessionEstablished && !offerInFlight &&
@@ -872,9 +890,19 @@ internal class RemoteSession(
             sessionEstablished = true
             main.removeCallbacks(reconnectDeadline)
             main.removeCallbacks(desktopChannelDeadline)
-            if (!dataOnly) onReadyForQuality()
+            if (!dataOnly) {
+                onReadyForQuality()
+                if (hdrSurface != null && !androidShareHost && !windowsLocked && hdrQuality == null) {
+                    val saved = identity.savedQuality(origin, peer)
+                    if (saved.startupRequest() == null && directAvcDecoder(saved) != null) {
+                        hdrQuality = saved
+                        hdrWaitingForRoute = true
+                    }
+                }
+            }
             if (tcpOnly) tcpMapping?.refresh()
         }
+        if (hdrWaitingForRoute && hdrRouteReady()) requestHdrViewer()
         if (hdrRouteReady()) pendingStartupHdrOffer?.let {
             pendingStartupHdrOffer = null
             receiveHdrOffer(it)
@@ -915,6 +943,10 @@ internal class RemoteSession(
         if (quality.activePreset != null && !supportsQualityPresets()) return false
         val body = quality.encodingLimits().put("type", "quality")
             .put("chroma444", quality.chroma444).put("hdr", quality.hdr)
+        if (hdrSurface != null && !quality.chroma444) {
+            val limit = if (quality.hdr) hdrDecoderName()?.let { main10HdrMaxHeight(it, quality) } else avcLimit(quality)
+            if (limit != null) body.put("maxHeight", limit)
+        }
         if (!channel.send(DataChannel.Buffer(ByteBuffer.wrap(body.toString().toByteArray(Charsets.UTF_8)), false))) {
             return false
         }
@@ -949,17 +981,31 @@ internal class RemoteSession(
             } else null
         pendingQuality = null
         main.removeCallbacks(qualityTimeout)
-        val wasHdr = hdrQuality != null
         if (result) {
-            val nextHdr = quality.takeIf { it.hdr }
-            if (nextHdr != hdrQuality) closeHdrViewer()
+            val nextHdr = quality.takeIf { it.hdr || (hdrSurface != null && directAvcDecoder(it) != null) }
+            if (nextHdr != hdrQuality && (nextHdr == null || !continueHdrStream(message, changedDisplay = false))) {
+                closeHdrViewer()
+            }
             hdrQuality = nextHdr
         }
         onQualityResult(result, if (result && quality.hdr && hdrSurface != null && hdrDecoderName() != null) null else note)
-        if (result && hdrQuality != null) {
-            if (wasHdr) scheduleHdrViewer()
-            else requestHdrViewer()
+        if (result && hdrQuality != null) requestHdrViewer()
+    }
+
+    private fun continueHdrStream(message: JSONObject, changedDisplay: Boolean): Boolean {
+        val viewer = hdrViewer ?: return false
+        val target = hdrSurface ?: return false
+        if (hdrRequest == null || !hdrRouteReady() || message.opt("hdrRequest") != hdrRequest) return false
+        hdrSourcePaused = false
+        viewer.switchingSource()
+        if (changedDisplay && target.active) {
+            // Keep the last presented image until a new keyframe or an explicit SDR fallback.
+            onHdrStatus(null)
         }
+        main.removeCallbacks(hdrDeadline)
+        main.removeCallbacks(hdrStartupDeadline)
+        main.postDelayed(hdrDeadline, 5_000)
+        return true
     }
 
     private fun hdrRouteReady(): Boolean =
@@ -973,25 +1019,36 @@ internal class RemoteSession(
         return bytes.size <= 105_000 && channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
     }
 
+    fun nativeVideoFps(now: Long): Int? = hdrViewer?.framesPerSecond(now)
+
     private fun scheduleHdrViewer() {
-        if (hdrQuality == null || hdrRequest != null) return
+        if (hdrQuality == null || hdrRequest != null || closed) return
         main.removeCallbacks(restartHdrViewer)
-        main.postDelayed(restartHdrViewer, 300)
+        main.post(restartHdrViewer)
     }
 
     private fun requestHdrViewer() {
-        if (hdrQuality == null || hdrRequest != null || !hdrRouteReady()) return
-        val decoder = hdrSurface?.let { hdrDecoderName() }
+        if (hdrQuality == null || hdrRequest != null || closed) return
+        hdrWaitingForRoute = !hdrRouteReady()
+        if (hdrWaitingForRoute) return
+        val quality = hdrQuality ?: return
+        val avc = !quality.hdr
+        val decoder = hdrSurface?.let { if (avc) directAvcDecoder(quality) else hdrDecoderName() }
         if (decoder == null) {
+            if (avc) return
             onHdrStatus("手机当前不支持 HDR10 显示或 Main 10 硬解")
             return
         }
         val request = randomId(16)
-        if (sendHdr(JSONObject().put("type", "hdr-media-start").put("request", request)
-                .put("maxHeight", main10HdrMaxHeight(decoder)))) {
+        val message = JSONObject().put("type", "hdr-media-start").put("request", request)
+            .put("maxHeight", if (avc) avcLimit(quality) ?: return else main10HdrMaxHeight(decoder, quality))
+        if (avc) message.put("avc", true)
+        if (sendHdr(message)) {
             hdrRequest = request
             onHdrStatus(null)
             main.postDelayed(hdrDeadline, 7_000)
+        } else if (!avc) {
+            onHdrStatus("HDR 请求发送失败")
         }
     }
 
@@ -1005,24 +1062,28 @@ internal class RemoteSession(
             if (target.waitingForFirstFrame && pendingStartupHdrOffer == null) pendingStartupHdrOffer = message
             return
         }
-        val decoder = hdrDecoderName() ?: return closeHdrViewer("手机当前无法使用 HDR10")
+        val quality = hdrQuality ?: return
+        val avc = !quality.hdr
+        val decoder = (if (avc) directAvcDecoder(quality) else hdrDecoderName())
+            ?: return closeHdrViewer("手机当前无法使用 HDR10")
         val relay = if (usingRelay) relayIceServer ?: return closeHdrViewer("HDR 中继暂不可用") else null
         main.removeCallbacks(hdrDeadline)
         main.postDelayed(hdrDeadline, 15_000)
         target.prepare(onReady = { surface ->
             if (hdrRequest == request && hdrRouteReady()) {
-                val viewer = runCatching { HdrViewerConnection(origin, relay, decoder, surface, main,
+                val viewer = runCatching { HdrViewerConnection(origin, relay, decoder, avc, hostPair, surface, main,
                     onAnswer = { answer ->
                         hdrRequest == request && sendHdr(JSONObject().put("type", "hdr-media-answer")
                             .put("request", request).put("sdp", answer))
                     },
                     onPresentation = { width, height ->
-                        if (hdrRequest == request && hdrRouteReady() && !target.active) {
+                        if (hdrRequest == request && hdrRouteReady() && !hdrSourcePaused) {
                             main.removeCallbacks(hdrDeadline)
                             main.removeCallbacks(hdrStartupDeadline)
                             hdrViewer?.rendered()
                             target.present()
-                            onHdrStatus("HDR 10-bit · HEVC Main 10 · ${width}×${height}")
+                            val format = if (avc) "SDR · H.264" else "HDR 10-bit · HEVC Main 10"
+                            onHdrStatus("$format · $width×$height")
                             sendHdr(JSONObject().put("type", "hdr-media-presented").put("request", request))
                         }
                     },
@@ -1033,7 +1094,7 @@ internal class RemoteSession(
                     return@prepare
                 }
                 hdrViewer = viewer
-                viewer.start(sdp)
+                viewer.start(sdp, message.optInt("encodedWidth"), message.optInt("encodedHeight"))
             }
         }, onLost = {
             if (hdrRequest == request) closeHdrViewer("HDR 显示已中断")
@@ -1044,6 +1105,8 @@ internal class RemoteSession(
         main.removeCallbacks(hdrDeadline)
         main.removeCallbacks(hdrStartupDeadline)
         main.removeCallbacks(restartHdrViewer)
+        hdrWaitingForRoute = false
+        hdrSourcePaused = false
         pendingStartupHdrOffer = null
         val request = hdrRequest
         hdrRequest = null
@@ -1051,7 +1114,7 @@ internal class RemoteSession(
         hdrViewer = null
         hdrSurface?.clear()
         if (notify && request != null) sendHdr(JSONObject().put("type", "hdr-media-stop").put("request", request))
-        onHdrStatus(note)
+        onHdrStatus(if (hdrQuality?.hdr == false) null else note)
     }
 
     fun canUseClipboard(): Boolean = permittedClipboard && !windowsLocked && !isViewingOnly() && !pictureInPicture &&
@@ -1329,7 +1392,7 @@ internal class RemoteSession(
         if (current !in ids) return
         val changedDisplay = lastInputDisplay.isNotEmpty() && current != lastInputDisplay
         if (changedDisplay) {
-            closeHdrViewer()
+            if (!continueHdrStream(message, changedDisplay = true)) closeHdrViewer()
             disableCursor()
             invalidateViewingInk()
             resetHover()
@@ -1971,7 +2034,7 @@ internal class RemoteSession(
             describeIceStage() + "\n\n" + (lastDirectProbe ?: "尚无 ICE 探测数据"))
     }
 
-    private fun makeOffer(restart: Boolean, prepared: SessionDescription? = null) {
+    private fun makeOffer(restart: Boolean) {
         offerInFlight = true
         offerSent = false
         restarting = restart
@@ -1994,20 +2057,15 @@ internal class RemoteSession(
                 verifyMediaSections(tunedSdp)
                 AnswerBinding.fingerprints(tunedSdp)
                 connection.setLocalDescription(object : SdpCallback() {
-                    override fun onSetFailure(error: String) = post {
-                        if (prepared != null && connection.signalingState() == PeerConnection.SignalingState.STABLE) {
-                            makeOffer(false)
-                        } else {
-                            fail("无法应用会话协商信息")
-                        }
-                    }
-
                     override fun onSetSuccess() = post {
                         val body = JSONObject().put("sdp", tunedSdp)
                             .put("permissions", JSONArray(requested))
                             .put("issuedAt", System.currentTimeMillis())
                             .put("directOnly", !usingRelay)
                         if (!restart && !dataOnly) body.put("fastSignaling", signaling.fastSignaling)
+                        if (!restart && deviceLogin != null) {
+                            body.put("loginId", deviceLogin.id).put("loginChallenge", deviceLogin.challenge)
+                        }
                         if (!restart && allowRelayFallback && !dataOnly && !requireAndroidShare) body.put("relayFallback", true)
                         if (separateAudio) body.put("separateAudio", true)
                         if (!dataOnly && "view" in requested) body.put("cursorOverlay", true)
@@ -2023,7 +2081,7 @@ internal class RemoteSession(
                                 val request = randomId(16)
                                 offeredStartupHdr = request
                                 body.put("initialHdr", JSONObject().put("request", request)
-                                    .put("maxHeight", main10HdrMaxHeight(decoder)))
+                                    .put("maxHeight", main10HdrMaxHeight(decoder, quality)))
                             }
                             quality.startupRequest(allowHdr = decoder != null)?.let {
                                 offeredStartupQuality = quality
@@ -2045,7 +2103,7 @@ internal class RemoteSession(
                 }, tuned)
             }
         }
-        if (prepared != null) callbacks.onCreateSuccess(prepared) else connection.createOffer(callbacks, constraints)
+        connection.createOffer(callbacks, constraints)
     }
 
     private fun applyAnswer(body: JSONObject) {
@@ -2092,6 +2150,8 @@ internal class RemoteSession(
             !dataOnly && "view" in granted && !androidShare)
         val binding = AnswerBinding(AnswerBinding.fingerprints(signedSdp), granted, audioSeparated,
             cursorOverlay == true, maxCustomBitrate as? Int, qualityPresets == true)
+        if (!restarting && deviceLogin != null) require(binding.fingerprints == deviceLogin.fingerprints &&
+            body.opt("remembered") == true && !androidShare)
         val remembered = body.opt("remembered") as? Boolean
         val proof = if (body.has("proof")) body.get("proof") as String else null
         val boot = body.opt("windowsBoot") == true
@@ -2131,6 +2191,10 @@ internal class RemoteSession(
                         hdrSurface?.waitForFirstFrame()
                         onHdrStatus(null)
                         main.postDelayed(hdrStartupDeadline, 10_000)
+                    } else if (appliedStartupQuality != null && hdrSurface != null &&
+                        offeredStartupQuality?.let(::directAvcDecoder) != null) {
+                        hdrQuality = offeredStartupQuality
+                        hdrWaitingForRoute = true
                     }
                     offeredStartupQuality = null
                     offeredStartupHdr = null
@@ -2171,6 +2235,11 @@ internal class RemoteSession(
                 permittedFiles = "files" in granted
                 lastAnswerAt = receivedAt
                 answered = true
+                if (!restarting && deviceLogin != null && connection.connectionState() == PeerConnection.PeerConnectionState.CONNECTED) {
+                    currentlyConnected = true
+                    main.removeCallbacks(stats)
+                    main.post(stats)
+                }
                 onViewModeChanged()
                 processingAnswer = false
                 offerInFlight = false
@@ -2351,7 +2420,8 @@ internal class RemoteSession(
         remoteRejected = 0
         previousRestartPairId = lastSelectedPairId
         iceStageTransport = IceStageTransport()
-        if (!connection.setConfiguration(directPeerConfiguration(origin, relayIceServer))) {
+        val config = directPeerConfiguration(origin, relayIceServer).apply { iceCandidatePoolSize = candidatePoolSize }
+        if (!connection.setConfiguration(config)) {
             fail(if (usingRelay) "无法配置服务器中继。" else directPathFailed)
             return
         }
@@ -2538,6 +2608,7 @@ internal class RemoteSession(
             val diagnosticNow = SystemClock.elapsedRealtime()
             onIceDiagnostics(listOfNotNull(describeIceStage(), iceDiagnostics(values, pair),
                 iceProbeTiming(pair, diagnosticNow)).joinToString("\n\n"))
+            hostPair = local?.type == "host" && remote?.type == "host"
             val route = describeRoute(local, remote)
             val rttMs = pair?.seconds("currentRoundTripTime")?.let { (it * 1000).roundToInt() }
             val rtt = rttMs?.let { "链路 RTT $it ms" }

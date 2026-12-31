@@ -11,7 +11,7 @@ function shouldDisableH265ForGpu(gpuNames) {
   return list.some((name) => typeof name === 'string' && LEGACY_H265_BLOCKLIST.some((pattern) => pattern.test(name)));
 }
 
-function tuneVideoSdp(sdp, startBitrateKbps = 4000, { chroma444 = false, hdr = false, disableH265 = false } = {}) {
+function tuneVideoSdp(sdp, startBitrateKbps = 4000, { chroma444 = false, hdr = false, disableH265 = false, preferredProfiles = [] } = {}) {
   if (typeof sdp !== 'string' || !sdp.includes('m=video ')) return sdp;
   const newline = sdp.includes('\r\n') ? '\r\n' : '\n';
   const lines = sdp.split(newline);
@@ -86,6 +86,8 @@ function tuneVideoSdp(sdp, startBitrateKbps = 4000, { chroma444 = false, hdr = f
         if (codec === 'h264' && fmtp.includes('profile-level-id=f400')) return 2;
       }
       if (codec === 'h264') {
+        const profile = preferredProfiles.findIndex(id => fmtp.includes('profile-level-id=' + id));
+        if (profile >= 0 && fmtp.includes('packetization-mode=1')) return 8 + profile;
         if (fmtp.includes('packetization-mode=1') && fmtp.includes('profile-level-id=42e0')) return 10;
         if (fmtp.includes('packetization-mode=1') && fmtp.includes('profile-level-id=4200')) return 11;
         if (fmtp.includes('packetization-mode=1') && fmtp.includes('profile-level-id=4d00')) return 12;

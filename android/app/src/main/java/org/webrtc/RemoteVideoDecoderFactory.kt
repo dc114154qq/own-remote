@@ -13,6 +13,7 @@ import android.view.Surface
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicReference
 
 // The pinned WebRTC SDK exposes its MediaCodec wrapper seam within this package.
@@ -22,6 +23,36 @@ internal class RemoteVideoDecoderFactory(private val eglContext: EglBase.Context
     private val software = SoftwareVideoDecoderFactory()
     private val platformSoftware = PlatformSoftwareVideoDecoderFactory(eglContext)
     private val glRenderer: String? by lazy { probeGlRenderer(eglContext) }
+
+    private data class PreparedCodec(val name: String, val instance: DecoderInstance)
+    private val pending = AtomicReference<CompletableFuture<PreparedCodec?>?>()
+
+    // Allocate only. WebRTC supplies the actual Surface and stream dimensions later.
+    fun prepareH264() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val ticket = CompletableFuture<PreparedCodec?>()
+        if (!pending.compareAndSet(null, ticket)) return
+        CompletableFuture.runAsync {
+            val prepared = runCatching {
+                val info = hardware.supportedCodecs.firstOrNull { it.name == "H264" } ?: return@runCatching null
+                val name = hardware.createDecoder(info)?.implementationName ?: return@runCatching null
+                if (lowLatencyColorFormat(name, "video/avc") == null || pending.get() !== ticket) return@runCatching null
+                PreparedCodec(name, createVendorCodec(name))
+            }.getOrNull()
+            ticket.complete(prepared)
+        }
+    }
+
+    // Exactly one caller owns the ticket. Never block a decode thread on cold initialization.
+    private fun takePrepared(name: String?): DecoderInstance? {
+        val ticket = pending.getAndSet(null) ?: return null
+        val ready = ticket.getNow(null)
+        if (ready != null && ready.name == name) return ready.instance
+        ticket.thenAcceptAsync { it?.instance?.wrapper?.release() }
+        return null
+    }
+
+    fun discardPrepared() { takePrepared(null) }
 
     override fun getSupportedCodecs(): Array<VideoCodecInfo> = stock.supportedCodecs
 
@@ -40,7 +71,7 @@ internal class RemoteVideoDecoderFactory(private val eglContext: EglBase.Context
                     preferredSetup = preferredSetup,
                     glRendererProvider = { glRenderer },
                     createCodec = { setup ->
-                        if (setup == DecoderSetup.VENDOR_LOW_LATENCY) createVendorCodec(name)
+                        if (setup == DecoderSetup.VENDOR_LOW_LATENCY) takePrepared(name) ?: createVendorCodec(name)
                         else DecoderInstance(wrappers.createByCodecName(name), emptyList())
                     },
                 )

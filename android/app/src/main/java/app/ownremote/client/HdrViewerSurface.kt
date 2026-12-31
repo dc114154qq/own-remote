@@ -11,7 +11,7 @@ internal class HdrViewerSurface(
     private val changed: (Boolean) -> Unit,
 ) : SurfaceHolder.Callback {
     val view = SurfaceView(sdr.context).apply {
-        contentDescription = "远程 Windows HDR 画面"
+        contentDescription = "远程 Windows 视频画面"
         isClickable = false
         isFocusable = false
         visibility = View.INVISIBLE
@@ -44,6 +44,12 @@ internal class HdrViewerSurface(
         active = true
         waitingForFirstFrame = false
         changed(true)
+    }
+
+    fun switchingSource() {
+        active = false
+        waitingForFirstFrame = true
+        changed(false)
     }
 
     fun clear() {

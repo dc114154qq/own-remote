@@ -9,6 +9,32 @@ import org.junit.Test
 
 class VideoQualityTest {
     @Test
+    fun preconfigureOnlyBoundedEvenMain10Sizes() {
+        assertTrue(validHdrFrameSize(2560, 1440))
+        assertTrue(validHdrFrameSize(2160, 3840))
+        assertFalse(validHdrFrameSize(0, 0))
+        assertFalse(validHdrFrameSize(2561, 1600))
+        assertFalse(validHdrFrameSize(4096, 2160))
+        assertFalse(validHdrFrameSize(3840, 3840))
+    }
+
+    @Test
+    fun hdrSwitchRequiresANewRenderedKeyframeEvenWhenCaptureTimestampsRepeat() {
+        val timeline = HdrFrameTimeline()
+        val old = timeline.submit(100, true, 0)
+        assertTrue(timeline.rendered(old, 0))
+        assertFalse(timeline.rendered(old, 1))
+        val delta = timeline.submit(100, false, 1)
+        assertFalse(timeline.rendered(delta, 1))
+        val next = timeline.submit(100, true, 1)
+        assertFalse(timeline.rendered(old, 1))
+        assertFalse(timeline.rendered(delta, 1))
+        assertTrue(timeline.rendered(next, 1))
+        assertFalse(timeline.rendered(next, 2))
+        assertTrue(timeline.rendered(timeline.submit(0, true, 2), 2))
+    }
+
+    @Test
     fun preservesAllCombinationsOfSupportedCapsAndAuto() {
         VideoQuality.resolutions.forEach { (width, height) ->
             VideoQuality.frameRates.forEach { fps ->
@@ -121,5 +147,18 @@ class VideoQualityTest {
         assertEquals("hd", decoded.copy(useCustomBitrate = false).encodingLimits().getString("preset"))
         assertNull(VideoQuality.decodePreference("1080/90/8000/0/0/0/0/hd"))
         assertNull(VideoQuality.decodePreference("1080/90/0/0/0/0/0/unknown"))
+    }
+    @Test
+    fun autoAndHighRefreshUseDecoderLimitsAtRequestedRate() {
+        for (fps in listOf(0, 60, 90, 120, 144)) {
+            val auto = VideoQuality(fps = fps)
+            val selected = nativeVideoHeight(auto, false) { _, height, rate ->
+                assertEquals(if (fps == 0) 60 else fps, rate)
+                height <= 1440
+            }
+            assertEquals(1440, selected)
+        }
+        assertEquals(1080, nativeVideoHeight(VideoQuality(2560, 1440, 144), true) { _, h, _ -> h <= 1080 })
+        assertNull(nativeVideoHeight(VideoQuality(), false) { _, _, _ -> false })
     }
 }

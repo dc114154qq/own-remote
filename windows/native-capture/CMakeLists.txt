@@ -5,7 +5,20 @@ if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Use the MSVC x64 toolchain with Windows SDK 10.0.26100.0.")
 endif()
 
-add_executable(uu-native-capture main.cpp hdr-encoder.cpp hdr-to-sdr.cpp yuv-readback.cpp)
+# Only the public API header is needed. The Windows driver supplies the runtime.
+set(NV_HEADER "${CMAKE_CURRENT_BINARY_DIR}/nvEncodeAPI.h")
+set(NV_SHA "4677a397e3ec5300a6b38bf49cba42bb63a922ab26f24bc63a05ed08857cba16")
+if(NOT EXISTS "${NV_HEADER}")
+  file(DOWNLOAD "https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/n12.2.72.0/include/ffnvcodec/nvEncodeAPI.h"
+    "${NV_HEADER}.part" EXPECTED_HASH "SHA256=${NV_SHA}" TLS_VERIFY ON TIMEOUT 45)
+  file(RENAME "${NV_HEADER}.part" "${NV_HEADER}")
+endif()
+file(SHA256 "${NV_HEADER}" NV_HASH)
+if(NOT NV_HASH STREQUAL NV_SHA)
+  message(FATAL_ERROR "Unexpected nvEncodeAPI.h digest")
+endif()
+
+add_executable(uu-native-capture main.cpp nv-encoder.cpp hdr-encoder.cpp hdr-to-sdr.cpp yuv-readback.cpp)
 target_compile_features(uu-native-capture PRIVATE cxx_std_17)
 target_compile_definitions(uu-native-capture PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_compile_options(uu-native-capture PRIVATE /W4 /EHsc)
@@ -43,7 +56,15 @@ add_custom_command(OUTPUT "${YUV_VERTEX}" "${YUV_PIXEL}" "${YUV_HDR_PIXEL}"
   COMMAND "${FXC_EXECUTABLE}" /nologo /T ps_4_0 /E Convert /Fh "${YUV_PIXEL}" /Vn YuvPixelShader "${YUV_SHADER}"
   COMMAND "${FXC_EXECUTABLE}" /nologo /T ps_4_0 /E ConvertHdr /Fh "${YUV_HDR_PIXEL}" /Vn YuvHdrPixelShader "${YUV_SHADER}"
   DEPENDS "${YUV_SHADER}" VERBATIM)
-add_custom_target(capture-yuv-shaders DEPENDS "${YUV_VERTEX}" "${YUV_PIXEL}" "${YUV_HDR_PIXEL}")
+set(YUV_PLANES)
+foreach(ENTRY HdrLuma HdrChroma SdrLuma SdrChroma)
+  set(HEADER "${CMAKE_CURRENT_BINARY_DIR}/${ENTRY}.h")
+  add_custom_command(OUTPUT "${HEADER}"
+    COMMAND "${FXC_EXECUTABLE}" /nologo /T ps_4_0 /E "${ENTRY}" /Fh "${HEADER}" /Vn "${ENTRY}Shader" "${YUV_SHADER}"
+    DEPENDS "${YUV_SHADER}" VERBATIM)
+  list(APPEND YUV_PLANES "${HEADER}")
+endforeach()
+add_custom_target(capture-yuv-shaders DEPENDS ${YUV_PLANES} "${YUV_VERTEX}" "${YUV_PIXEL}" "${YUV_HDR_PIXEL}")
 add_dependencies(uu-native-capture capture-yuv-shaders)
 target_include_directories(uu-native-capture PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 

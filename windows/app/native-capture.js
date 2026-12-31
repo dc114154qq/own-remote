@@ -115,15 +115,56 @@ function frameTexture(value, size, lastSequence, lastTimestamp) {
   };
 }
 
+function captureArgs(bounds, fps) {
+  return ['--parent', String(process.pid), '--monitor-x', String(bounds.x + Math.floor(bounds.width / 2)),
+    '--monitor-y', String(bounds.y + Math.floor(bounds.height / 2)), '--max-fps', String(fps)];
+}
+
+// Before activation the worker may only report that the GPU resources are ready.
+function prepareNativeDesktop(binary, bounds, start = spawn) {
+  const child = start(binary, [...captureArgs(bounds, defaultVideoFrameRate), '--readback-on-hdr', '--wait-start'],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let state = 'waiting';
+  let pending = '';
+  function stop() {
+    if (state === 'used' || state === 'stopped') return;
+    state = 'stopped';
+    if (child.stdin.writable) child.stdin.end('stop\n');
+  }
+  function prepared(chunk) {
+    pending += chunk.toString();
+    if (state !== 'waiting' || pending.length > 64) return stop();
+    if (!pending.includes('\n')) return;
+    if (pending !== '{"type":"prepared"}\n') return stop();
+    state = 'ready';
+  }
+  child.stdout.on('data', prepared);
+  child.stderr.on('data', stop);
+  for (const stream of [child, child.stdin, child.stdout, child.stderr]) stream.on('error', stop);
+  child.once('exit', stop);
+  return {
+    stop,
+    ready: () => state === 'ready' && child.stdin.writable,
+    take(current) {
+      if (state !== 'ready' || !child.stdin.writable || ['x', 'y', 'width', 'height'].some(k => bounds[k] !== current[k])) {
+        stop();
+        return null;
+      }
+      state = 'used';
+      child.stdout.off('data', prepared);
+      child.stderr.off('data', stop);
+      return child;
+    }
+  };
+}
+
 function openNativeCapture({ binary, bounds, target, sharedTexture, available, failed, cursorChanged, bitmapReady, readbackFrame,
-  readbackOnHdr = false, maxFps = defaultVideoFrameRate, start = spawn }) {
+  readbackOnHdr = false, maxFps = defaultVideoFrameRate, start = spawn, prepared, preferDxgi = false }) {
   const size = { width: bounds.width, height: bounds.height };
   let frameRate = maxFps && qualityFrameRates.has(maxFps) ? maxFps : defaultVideoFrameRate;
-  const args = ['--parent', String(process.pid),
-    '--monitor-x', String(bounds.x + Math.floor(bounds.width / 2)),
-    '--monitor-y', String(bounds.y + Math.floor(bounds.height / 2)), '--max-fps', String(frameRate)];
+  const args = captureArgs(bounds, frameRate);
   if (readbackFrame) args.push(readbackOnHdr ? '--readback-on-hdr' : '--readback');
-  const child = start(binary, args, { windowsHide: true, stdio: ['pipe', 'pipe', readbackFrame ? 'pipe' : 'ignore'] });
+  const child = prepared ?? start(binary, args, { windowsHide: true, stdio: ['pipe', 'pipe', readbackFrame ? 'pipe' : 'ignore'] });
   let stopped = false;
   let ready = false;
   let sentFrame = false;
@@ -243,6 +284,7 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
       if (!available() || value.x !== bounds.x || value.y !== bounds.y ||
           value.width !== size.width || value.height !== size.height) return fail();
       displayColor = {
+        ...(value.dxgi === true ? { dxgi: true } : {}),
         hdrDisplay: value.hdrDisplay === true,
         bitsPerColor: Number.isInteger(value.bitsPerColor) && value.bitsPerColor >= 6 && value.bitsPerColor <= 16
           ? value.bitsPerColor : 8
@@ -256,6 +298,7 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
       if (readback) waitForFrame();
       captureReady(true);
     }
+    else if (ready && value?.type === 'wgc-active') delete displayColor.dxgi;
     else if (value?.type === 'frame' && !readback) queueFrame(value);
     else if (ready && value?.type === 'readback' && readback) {
       const { sequence, timestampUs } = value;
@@ -351,15 +394,19 @@ function openNativeCapture({ binary, bounds, target, sharedTexture, available, f
   child.once('error', fail);
   child.once('exit', fail);
   child.stdout.once('end', fail);
+  if (prepared) child.stdin.write('fps ' + frameRate + (preferDxgi ? '\nstart-dxgi\n' : '\nstart\n'));
   deadline = setTimeout(fail, readbackFrame ? 4500 : 2500);
   deadline.unref();
 
   return {
     stop, configured, started, setFrameRate, acknowledgeReadback,
+    useWindowCapture() {
+      if (prepared && preferDxgi && !stopped && child.stdin.writable) child.stdin.write('use-wgc\n');
+    },
     displayColor: () => ({ ...displayColor }),
     capturing: () => !stopped && ready && available(),
     usable: () => !stopped && sentFrame && available()
   };
 }
 
-module.exports = { encodeRgbaPng, frameTexture, nativeCursor, nativeCursorBitmap, openNativeCapture };
+module.exports = { encodeRgbaPng, frameTexture, nativeCursor, nativeCursorBitmap, openNativeCapture, prepareNativeDesktop };

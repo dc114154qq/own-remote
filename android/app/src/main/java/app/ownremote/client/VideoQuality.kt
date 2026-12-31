@@ -120,3 +120,17 @@ internal object CustomBitrateScale {
         return to[start] + ((input - from[start]) * (to[end] - to[start]) + span - 1) / span
     }
 }
+
+// Select a decoder-supported size at the requested rate, including auto resolution.
+internal fun nativeVideoHeight(
+    quality: VideoQuality,
+    hevc: Boolean,
+    supported: (Int, Int, Int) -> Boolean,
+): Int? {
+    val fps = quality.fps.takeIf { it > 0 } ?: 60
+    val limit = quality.height.takeIf { it > 0 } ?: 2160
+    return VideoQuality.resolutions.asReversed().firstOrNull { (width, height) ->
+        height in 720..limit && !(height == 2160 && fps > (if (hevc) 120 else 60)) &&
+            supported(width, height, fps)
+    }?.second
+}

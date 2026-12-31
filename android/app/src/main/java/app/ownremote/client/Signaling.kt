@@ -59,6 +59,8 @@ internal class Signaling(
         stop()
         val endpoint = parseOrigin(origin)
         val request = Request.Builder().url(endpoint + "/v1/ws").build()
+        // Authenticate on the socket reader while the activity builds its first device cards.
+        val presence = presenceRequest(origin).toString()
         socket = http.newWebSocket(request, object : WebSocketListener() {
             private var authStarted: Long? = null
 
@@ -67,36 +69,37 @@ internal class Signaling(
                     webSocket.close(1009, "message too large")
                     return
                 }
-                // Exclude time spent waiting behind the first UI layout.
                 val receivedAt = android.os.SystemClock.elapsedRealtime()
-                main.post {
-                    if (socket !== webSocket) return@post
-                    try {
-                        val event = JSONObject(text)
-                        when (event.getString("type")) {
-                            "challenge" -> {
-                                check(!ready)
-                                val nonce = event.getString("nonce")
-                                require(fromBase64(nonce, 64).size in 16..64)
-                                val signature = identity.sign("uu-auth-v1\n$nonce")
-                                authStarted = android.os.SystemClock.elapsedRealtime()
-                                check(send(JSONObject()
-                                    .put("type", "auth")
-                                    .put("id", identity.id)
-                                    .put("signature", signature)))
-                                // The broker reads this frame only after verifying the authentication frame.
-                                check(requestPresence(origin))
-                            }
-                            "ready" -> {
-                                fastSignaling = authStarted?.let { receivedAt - it in 0L until 100L } == true
-                                ready = true
-                                onEvent(event)
-                            }
-                            else -> if (ready || event.optString("type") == "error") onEvent(event)
-                        }
-                    } catch (_: Exception) {
-                        webSocket.close(1008, "invalid message")
+                try {
+                    val event = JSONObject(text)
+                    val type = event.getString("type")
+                    if (type == "challenge") {
+                        check(authStarted == null)
+                        val nonce = event.getString("nonce")
+                        require(fromBase64(nonce, 64).size in 16..64)
+                        val auth = JSONObject().put("type", "auth").put("id", identity.id)
+                            .put("signature", identity.sign("uu-auth-v1\n$nonce"))
+                        authStarted = android.os.SystemClock.elapsedRealtime()
+                        check(webSocket.send(auth.toString()))
+                        check(webSocket.send(presence))
+                        return
                     }
+                    val started = authStarted
+                    main.post {
+                        if (socket !== webSocket) return@post
+                        try {
+                            if (type == "ready") {
+                                check(started != null && !ready)
+                                fastSignaling = receivedAt - started in 0L until 100L
+                                ready = true
+                            }
+                            if (ready || type == "error") onEvent(event)
+                        } catch (_: Exception) {
+                            webSocket.close(1008, "invalid message")
+                        }
+                    }
+                } catch (_: Exception) {
+                    webSocket.close(1008, "invalid message")
                 }
             }
 
@@ -142,8 +145,10 @@ internal class Signaling(
         }
     }
 
-    fun requestPresence(origin: String): Boolean =
-        send(JSONObject().put("type", "list").put("peers", org.json.JSONArray(identity.localDeviceIds(origin))))
+    private fun presenceRequest(origin: String) =
+        JSONObject().put("type", "list").put("peers", org.json.JSONArray(identity.localDeviceIds(origin)))
+
+    fun requestPresence(origin: String): Boolean = send(presenceRequest(origin))
 
     fun send(value: JSONObject): Boolean = socket?.send(value.toString()) == true
 

@@ -285,7 +285,7 @@ function sendHostDisplays(call) {
     scaleFactor: Number.isFinite(d.scaleFactor) && d.scaleFactor >= 0.5 && d.scaleFactor <= 4 ? d.scaleFactor : 1
   }));
   const mids = advertisedPreviewMids(call);
-  return sendData(call, { type: 'displays', current: currentId, displays: list, switchResult: true, powerRequestVersion: 1,
+  return sendData(call, { type: 'displays', current: currentId, displays: list, switchResult: true, powerRequestVersion: 1, nativeAvc: true,
     previewMid: mids[0], ...(mids.length ? { previewMids: mids } : {}) });
 }
 
@@ -812,7 +812,9 @@ async function switchHostDisplay(call, targetId) {
       return;
     }
     if (!replacement || replacement.readyState !== 'live') throw Error('新显示器未提供画面。');
-    await waitForCaptureFrame(call, replacement);
+    // While native video is presenting, this track is the fallback. The
+    // approved live track can be bound without waiting for a second decoder.
+    if (!call.hdrMediaPresented || !call.hdrMediaRequest) await waitForCaptureFrame(call, replacement);
     if (!currentDesktop()) return;
     replacement.contentHint = 'motion';
     await call.videoSender.replaceTrack(replacement);
@@ -828,12 +830,15 @@ async function switchHostDisplay(call, targetId) {
     call.local?.addTrack(replacement);
     call.local?.removeTrack(previous);
     call.displayId = info.current;
-    await closeHostNativeCapture(call);
+    if (!call.nativeAvcSending || !info.hdrRequest) call.hdrMediaPresented = false;
+    call.hdrSourcePaused = false;
+    const closingCapture = closeHostNativeCapture(call);
     previous.stop();
     watchHostVideoTrack(call, replacement);
     const mids = advertisedPreviewMids(call);
     sendData(call, { type: 'displays', current: info.current, displays: info.displays, switchResult: true,
-      previewMid: mids[0], ...(mids.length ? { previewMids: mids } : {}) });
+      hdrRequest: info.hdrRequest, previewMid: mids[0], ...(mids.length ? { previewMids: mids } : {}) });
+    await closingCapture;
     call.startupNativeTrack = call.cursorNegotiated ? replacement : undefined;
     call.autoResolutionCeiling = undefined;
     call.automaticSlowFrames = undefined;
@@ -2310,7 +2315,7 @@ const disableControllerH265 = (() => {
   }
 })();
 
-function preferHardwareVideoCodecs(transceiver, direction, { chroma444 = false } = {}) {
+function preferHardwareVideoCodecs(transceiver, direction, { chroma444 = false, preferredProfiles = [] } = {}) {
   if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
   const source = direction === 'send' ? RTCRtpSender : RTCRtpReceiver;
   const codecs = source?.getCapabilities?.('video')?.codecs;
@@ -2332,6 +2337,8 @@ function preferHardwareVideoCodecs(transceiver, direction, { chroma444 = false }
       if (mime === 'video/h264' && fmtp.includes('profile-level-id=f400')) return 2;
     }
     if (mime === 'video/h264') {
+      const profile = preferredProfiles.findIndex(id => fmtp.includes('profile-level-id=' + id));
+      if (profile >= 0 && fmtp.includes('packetization-mode=1')) return 8 + profile;
       if (fmtp.includes('packetization-mode=1') && fmtp.includes('profile-level-id=42e0')) return 10;
       if (fmtp.includes('packetization-mode=1') && fmtp.includes('profile-level-id=4200')) return 11;
       if (fmtp.includes('packetization-mode=1') && fmtp.includes('profile-level-id=4d00')) return 12;
@@ -2348,6 +2355,26 @@ function preferHardwareVideoCodecs(transceiver, direction, { chroma444 = false }
   };
   const ordered = [...pool].sort((a, b) => rank(a) - rank(b));
   try { transceiver.setCodecPreferences(ordered); } catch { /* Browser will fall back to default codec list. */ }
+}
+
+// Chromium can offer Baseline via OpenH264 even on machines with a hardware
+// Main/High encoder. Retain Baseline for low loads and cache observed fallbacks.
+const h264EncodingResults = new Map();
+
+function preferredEncoderProfiles(quality) {
+  if (!quality || quality.hdr || quality.chroma444 || (quality.height < 1440 && quality.fps <= 60)) return [];
+  return ['6400', '4d00'].filter(id => h264EncodingResults.get(id) !== false)
+    .sort((a, b) => Number(h264EncodingResults.has(b)) - Number(h264EncodingResults.has(a)));
+}
+
+function recordEncoderResult(stats, outbound) {
+  if (!outbound?.framesEncoded || typeof outbound.powerEfficientEncoder !== 'boolean') return;
+  const codec = stats.get(outbound.codecId);
+  if (codec?.mimeType?.toLowerCase() !== 'video/h264') return;
+  const profile = /profile-level-id=(6400|4d00)/i.exec(codec.sdpFmtpLine || '')?.[1].toLowerCase();
+  if (!profile || h264EncodingResults.get(profile) === outbound.powerEfficientEncoder) return;
+  h264EncodingResults.set(profile, outbound.powerEfficientEncoder);
+  void api.observeEncoder(profile, outbound.powerEfficientEncoder).catch(() => {});
 }
 
 async function setHostEncoding(call, quality, track = call.videoSender?.track) {
@@ -2410,14 +2437,20 @@ function usesAutoSdrQuality(quality) {
 }
 
 function stopHostHdrMedia(call, notify = true) {
+  if (call.pendingHdrStart) {
+    clearTimeout(call.pendingHdrStart.timer);
+    call.pendingHdrStart = undefined;
+  }
   const request = call.hdrMediaRequest;
   if (!request) return;
   const early = call.hdrMediaStarting && !call.hostEstablishedConfirmed;
   call.hdrMediaStarting = false;
   call.pendingHdrEvent = undefined;
   call.hdrMediaRequest = undefined;
+  call.nativeAvcSending = false;
   const wasPresented = call.hdrMediaPresented === true;
   call.hdrMediaPresented = false;
+  call.hdrSourcePaused = false;
   void api.stopHdrMedia({ id: call.id, request }).catch(() => {});
   if (notify) {
     const event = { type: 'hdr-media-ended', request };
@@ -2429,19 +2462,41 @@ function stopHostHdrMedia(call, notify = true) {
 
 async function beginHostHdrMedia(call, event, startup = false) {
   const { request, maxHeight = 1080 } = event;
+  const quality = call.lastQuality ?? autoQuality;
+  const avc = event.avc === true && !startup && !quality.hdr && !quality.chroma444 &&
+    (!quality.height || quality.height >= maxHeight);
   if (current !== call || (!startup && (!routeAllowed(call) || !call.establishedReported)) ||
       (startup && (call.restartCount !== 0 || call.usingRelay)) ||
-      !call.permissions.includes('view') || !call.lastQuality?.hdr ||
+      !call.permissions.includes('view') || (!avc && !call.lastQuality?.hdr) ||
       call.restartInProgress || call.hostSecureDesktop || call.hdrMediaRequest ||
-      performance.now() < (call.nextHdrMediaRequest || 0) ||
       typeof request !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(request) ||
       ![720, 1080, 1440, 2160].includes(maxHeight)) return;
+  // A screen change may request a new stream while the previous worker is shutting down.
+  // Keep the rate limit, but do not lose the current request during the cooldown.
+  const remaining = (call.nextHdrMediaRequest || 0) - performance.now();
+  if (call.pendingHdrStart) {
+    clearTimeout(call.pendingHdrStart.timer);
+    call.pendingHdrStart = undefined;
+  }
+  if (remaining > 0) {
+    const display = call.displayId;
+    const generation = call.restartCount;
+    const timer = setTimeout(() => {
+      call.pendingHdrStart = undefined;
+      if (current === call && call.displayId === display && call.restartCount === generation) {
+        void beginHostHdrMedia(call, event, startup);
+      }
+    }, Math.ceil(remaining));
+    call.pendingHdrStart = { request, timer };
+    return;
+  }
   call.nextHdrMediaRequest = performance.now() + 750;
+  call.nativeAvcSending = !!avc;
   call.hdrMediaStarting = startup;
   call.pendingHdrEvent = undefined;
   call.hdrMediaRequest = request;
   const started = await api.startHdrMedia({ id: call.id, request, relay: call.usingRelay === true,
-    quality: call.lastQuality, maxHeight })
+    quality, maxHeight, avc: !!avc, lan: call.hostPair === true })
     .catch(() => false);
   if (!started && call.hdrMediaRequest === request) stopHostHdrMedia(call);
 }
@@ -2531,16 +2586,23 @@ async function applyHostQuality(call, event) {
   try {
     ok = await setHostEncoding(call, quality);
     if (ok) {
-      const previous = call.lastQuality;
+      const previous = call.lastQuality ?? autoQuality;
       call.lastQuality = quality;
-      if (!previous || qualityKey(previous) !== qualityKey(quality)) stopHostHdrMedia(call);
+      if (!previous || qualityKey(previous) !== qualityKey(quality)) {
+        const hdrRequest = call.hdrMediaRequest;
+        const maxHeight = event.maxHeight ?? (quality.hdr ? undefined : avcHeightLimit(quality));
+        const reused = !!quality.hdr === !!previous.hdr && hdrRequest && (call.hdrMediaPresented || call.hdrSourcePaused) &&
+          await api.updateHdrMedia({ id: call.id, request: hdrRequest, quality, maxHeight }).catch(() => false);
+        if (!reused && call.hdrMediaRequest === hdrRequest) stopHostHdrMedia(call);
+        if (reused && call.hdrMediaRequest === hdrRequest) colorFeedback.hdrRequest = hdrRequest;
+      }
       if (quality.chroma444 || quality.hdr) {
         const codecInfo = await activeOutboundVideoCodec(call);
         const dc = call.nativeCapture?.displayColor;
-        colorFeedback = inspectColorNegotiation(quality, codecInfo, {
+        Object.assign(colorFeedback, inspectColorNegotiation(quality, codecInfo, {
           captureHdr: false,
           ...(dc ? { hdrDisplay: dc.hdrDisplay, bitsPerColor: dc.bitsPerColor } : {})
-        });
+        }));
       }
     }
   } catch {
@@ -2552,6 +2614,117 @@ async function applyHostQuality(call, event) {
     }
     if (call.startupNativeTrack) syncHostCursor(call);
   }
+}
+
+function stopNativeViewer(call, notify = true) {
+  const viewer = call.nativeViewer;
+  if (!viewer) return;
+  call.nativeViewer = undefined;
+  clearTimeout(viewer.deadline);
+  clearInterval(viewer.monitor);
+  if (viewer.track && call.media?.getVideoTracks().includes(viewer.track)) {
+    call.media.removeTrack(viewer.track);
+    if (viewer.original?.readyState === 'live') call.media.addTrack(viewer.original);
+    if (current === call && routeAllowed(call)) playRemote(call);
+  }
+  viewer.peer?.close();
+  if (notify) sendData(call, { type: 'hdr-media-stop', request: viewer.request });
+}
+
+function avcHeightLimit(quality) {
+  return Math.min(quality.height || 2160, quality.fps > 60 ? 1440 : 2160);
+}
+
+function requestNativeViewer(call, quality, keepRequest) {
+  if (call.nativeViewer?.request && call.nativeViewer.request === keepRequest) return;
+  stopNativeViewer(call);
+  quality ??= autoQuality;
+  if (quality.hdr || quality.chroma444 || !controllerQualityReady(call) ||
+      call.remoteSecureDesktop || !call.nativeAvcSupported ||
+      typeof MediaStreamTrackProcessor !== 'function') return;
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const request = btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').slice(0, 22);
+  if (!sendData(call, { type: 'hdr-media-start', request, maxHeight: avcHeightLimit(quality), avc: true })) return;
+  call.nativeViewer = { request, deadline: setTimeout(() => stopNativeViewer(call), 12000) };
+}
+
+async function receiveNativeOffer(call, event) {
+  const viewer = call.nativeViewer;
+  const relay = !!call.usingRelay;
+  if (!viewer || viewer.peer || viewer.request !== event.request || event.relay !== relay ||
+      !controllerQualityReady(call) || (relay && !call.videoRelay) || typeof event.sdp !== 'string' || event.sdp.length > 96000) return;
+  const live = () => call.nativeViewer === viewer && controllerQualityReady(call) &&
+    !call.remoteSecureDesktop && !!call.usingRelay === relay;
+  const fail = () => { if (call.nativeViewer === viewer) stopNativeViewer(call); };
+  const candidateAllowed = line => / udp /i.test(line) && / typ relay/i.test(line) === relay;
+  const lines = event.sdp.split(/\r?\n/);
+  if (lines.filter(line => line.startsWith('m=')).length !== 1 ||
+      !lines.some(line => line.startsWith('m=video ')) ||
+      !lines.some(line => /^a=rtpmap:\d+ H264\/90000$/i.test(line)) ||
+      lines.some(line => /^a=candidate:/i.test(line) && !candidateAllowed(line))) return fail();
+  try {
+    const configuration = iceConfiguration();
+    if (relay) Object.assign(configuration, { iceServers: [call.videoRelay], iceTransportPolicy: 'relay' });
+    const peer = viewer.peer = new RTCPeerConnection(configuration);
+    const direct = async () => {
+      const stats = await peer.getStats();
+      const pair = selectedIcePair(stats, true);
+      const inbound = [...stats.values()].find(item => item.type === 'inbound-rtp' && item.kind === 'video');
+      if (inbound?.framesDecoded !== viewer.decoded || !viewer.lastFrameAt) {
+        viewer.decoded = inbound?.framesDecoded;
+        viewer.lastFrameAt = performance.now();
+      }
+      if (performance.now() - viewer.lastFrameAt > 4500) return false;
+      if (pair?.state !== 'succeeded') return false;
+      const candidates = [stats.get(pair.localCandidateId), stats.get(pair.remoteCandidateId)];
+      return relay ? candidates.every(item => item?.protocol === 'udp' && item.candidateType === 'relay')
+        : isDirectUdpPair(...candidates);
+    };
+    peer.onconnectionstatechange = () => {
+      if (['disconnected', 'failed', 'closed'].includes(peer.connectionState)) fail();
+    };
+    peer.ontrack = async ({ track }) => {
+      if (!live() || track.kind !== 'video' || viewer.track) return fail();
+      viewer.track = track;
+      track.onended = fail;
+      try {
+        const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+        const { value } = await reader.read();
+        reader.releaseLock();
+        if (!value) return fail();
+        value.close();
+        if (!await direct() || !live()) return fail();
+        const original = call.media?.getVideoTracks()[0];
+        if (!original) return fail();
+        viewer.original = original;
+        call.media.removeTrack(original);
+        call.media.addTrack(track);
+        playRemote(call);
+        if (!sendData(call, { type: 'hdr-media-presented', request: viewer.request })) return fail();
+        clearTimeout(viewer.deadline);
+        viewer.monitor = setInterval(() => {
+          if (!live()) return fail();
+          direct().then(ok => { if (!ok) fail(); }).catch(fail);
+        }, 1000);
+      } catch { fail(); }
+    };
+    await peer.setRemoteDescription({ type: 'offer', sdp: event.sdp });
+    const answer = await peer.createAnswer();
+    if (!live() || !/^m=video (?!0 )/m.test(answer.sdp)) return fail();
+    const gathered = new Promise(resolve => {
+      peer.onicecandidate = ({ candidate }) => {
+        if (!candidate || candidate.type === (relay ? 'relay' : 'srflx')) resolve();
+        else if (call.hostPair && candidate.type === 'host' && candidate.protocol === 'udp') setTimeout(resolve, 100);
+      };
+      setTimeout(resolve, 2000);
+    });
+    await peer.setLocalDescription(answer);
+    await gathered;
+    if (!live()) return fail();
+    const sdp = peer.localDescription.sdp.split('\r\n')
+      .filter(line => !line.startsWith('a=candidate:') || candidateAllowed(line)).join('\r\n');
+    if (!sdp.includes('a=candidate:') || !sendData(call, { type: 'hdr-media-answer', request: viewer.request, sdp })) fail();
+  } catch { fail(); }
 }
 
 function controllerQualityReady(call) {
@@ -2636,9 +2809,10 @@ function refreshControllerQuality(call) {
     state.ready = true;
     state.restoreAttempts = 0;
     state.restoreAt = now + 350;
-    state.restored = call.restartCount === 0 && !restore.chroma444 && !restore.hdr &&
-      Boolean(confirmedStartupQuality(restore, state.startupApplied));
+    state.restored = usesAutoQuality(restore) || (call.restartCount === 0 && !restore.chroma444 && !restore.hdr &&
+      Boolean(confirmedStartupQuality(restore, state.startupApplied)));
     state.manualOverride = false;
+    if (state.restored && call.nativeAvcSupported) requestNativeViewer(call, restore);
     showQualityState(call, usesAutoQuality(state.saved) ? '' : state.restored ? '已恢复记住的画质上限' : '等待恢复已记住的画质');
   }
   if (!usesAutoQuality(state.saved) && !state.restored && !state.manualOverride &&
@@ -2709,6 +2883,7 @@ async function receiveControllerQuality(call, event) {
     showQualityState(call, '被控端未应用这组设置');
     return;
   }
+  requestNativeViewer(call, completed.quality, event.hdrRequest);
   const colorNote = formatColorFeedback(completed);
   if (!completed.manual) {
     state.restored = true;
@@ -3398,7 +3573,11 @@ function adoptChannel(call, channel) {
     } else if (event.type === 'screen-mode-result' && call.role === 'controller') {
       if (data.length <= 192) receiveScreenModeResult(call, event);
     } else if (event.type === 'quality' && call.role === 'host') {
-      if (data.length <= 160) await applyHostQuality(call, event);
+      if (data.length <= 200) await applyHostQuality(call, event);
+    } else if (event.type === 'hdr-media-offer' && call.role === 'controller' && channel === call.channel) {
+      await receiveNativeOffer(call, event);
+    } else if (event.type === 'hdr-media-ended' && call.role === 'controller' && channel === call.channel) {
+      if (call.nativeViewer?.request === event.request) stopNativeViewer(call, false);
     } else if (event.type === 'hdr-media-start' && call.role === 'host') {
       if (channel === call.channel && data.length <= 96) await beginHostHdrMedia(call, event);
     } else if (event.type === 'hdr-media-answer' && call.role === 'host') {
@@ -3407,10 +3586,14 @@ function adoptChannel(call, channel) {
         if (!accepted && event.request === call.hdrMediaRequest) stopHostHdrMedia(call);
       }
     } else if (event.type === 'hdr-media-stop' && call.role === 'host') {
-      if (channel === call.channel && event.request === call.hdrMediaRequest) stopHostHdrMedia(call, false);
+      if (channel === call.channel && typeof event.request === 'string' &&
+          (event.request === call.hdrMediaRequest || event.request === call.pendingHdrStart?.request)) {
+        stopHostHdrMedia(call, false);
+      }
     } else if (event.type === 'hdr-media-presented' && call.role === 'host') {
       if (channel === call.channel && call.hdrMediaRequest && event.request === call.hdrMediaRequest &&
           data.length <= 100 && !call.hdrMediaPresented) {
+        call.hdrSourcePaused = false;
         call.hdrMediaPresented = true;
         void setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
       }
@@ -3481,6 +3664,10 @@ function adoptChannel(call, channel) {
       }
     } else if (event.type === 'displays' && call.role === 'controller') {
       if (Array.isArray(event.displays) && event.displays.length > 0) {
+        if (event.nativeAvc && !call.nativeAvcSupported) {
+          call.nativeAvcSupported = true;
+          if (call.qualityControl?.ready && call.qualityControl.restored) requestNativeViewer(call, call.qualityControl.saved);
+        }
         const select = $('remote-display');
         select.replaceChildren(...event.displays.slice(0, 16).map((item) => {
           const opt = document.createElement('option');
@@ -3559,6 +3746,7 @@ function adoptChannel(call, channel) {
         const canSignIn = event.locked && event.canSignIn === true;
         if (Boolean(call.remoteSecureDesktop) === event.locked && Boolean(call.remoteWindowsSignIn) === canSignIn) return;
         if (event.locked) releaseInput();
+        if (event.locked) stopNativeViewer(call);
         call.remoteSecureDesktop = event.locked;
         call.remoteWindowsSignIn = canSignIn;
         if (!event.locked) {
@@ -3633,9 +3821,90 @@ function adoptChannel(call, channel) {
 const directTimeout = 12_000;
 const directFailure = '未能建立 UDP 直连。请检查两端网络后重试。';
 
-function createCall(id, role, peer, requested, directOnly, diagnosticId) {
-  if (directOnly !== true) throw Error('连接需要双方确认仅 UDP 直连。');
+const loginPeers = new Map();
+
+function dropLogin(id, notify = false) {
+  const entry = loginPeers.get(id);
+  if (!entry) return;
+  loginPeers.delete(id);
+  clearTimeout(entry.retry);
+  entry.rtc.close();
+  if (notify) void api.loginSignal(id, 'close').catch(() => {});
+}
+
+async function prepareLogin({ id, sdp }) {
+  if (loginPeers.has(id)) return;
   const rtc = new RTCPeerConnection(iceConfiguration());
+  const entry = { rtc, incoming: [], channels: [] };
+  loginPeers.set(id, entry);
+  const live = () => loginPeers.get(id) === entry;
+  const fail = () => { if (live()) dropLogin(id, true); };
+  rtc.onicecandidate = ({ candidate }) => {
+    if (candidate && live()) void api.loginSignal(id, 'candidate', { candidate: candidate.toJSON() }).catch(fail);
+  };
+  rtc.onconnectionstatechange = () => {
+    if (['disconnected', 'failed', 'closed'].includes(rtc.connectionState)) fail();
+  };
+  rtc.ondatachannel = ({ channel }) => {
+    if (!live()) return channel.close();
+    if (channel.label !== 'login-v1') {
+      // The controller may open the real channels just before its signed offer arrives.
+      if (!entry.confirmed || entry.channels.length >= 8) return channel.close();
+      entry.channels.push(channel);
+      return;
+    }
+    if (entry.login) return channel.close();
+    entry.login = channel;
+    channel.onclose = fail;
+    const confirm = async () => {
+      if (!live() || entry.confirming || channel.readyState !== 'open') return;
+      entry.confirming = true;
+      const stats = await rtc.getStats();
+      if (!live() || entry.confirmed) return;
+      const pair = selectedIcePair(stats, true);
+      const local = stats.get(pair?.localCandidateId);
+      const remote = stats.get(pair?.remoteCandidateId);
+      // SCTP may open before Chromium has published the nominated pair to getStats().
+      if (!local || !remote || pair.state !== 'succeeded') {
+        entry.retries = (entry.retries || 0) + 1;
+        if (entry.retries > 20) return fail();
+        entry.confirming = false;
+        entry.retry = setTimeout(() => void confirm().catch(fail), 50);
+        return;
+      }
+      if (!isDirectUdpPair(local, remote)) return fail();
+      if (!await api.loginSignal(id, 'connected') || !live()) return fail();
+      entry.confirmed = true;
+      channel.send('ready');
+    };
+    channel.onopen = () => void confirm().catch(fail);
+    if (channel.readyState === 'open') channel.onopen();
+  };
+  try {
+    await rtc.setRemoteDescription({ type: 'offer', sdp });
+    if (!live()) return;
+    entry.remoteSet = true;
+    await flushIncoming(entry);
+    await rtc.setLocalDescription(await rtc.createAnswer());
+    if (live() && !await api.loginSignal(id, 'answer', { sdp: rtc.localDescription.sdp })) fail();
+  } catch { fail(); }
+}
+
+function takeLogin(id) {
+  const entry = loginPeers.get(id);
+  if (!entry?.confirmed || entry.rtc.connectionState !== 'connected' || entry.login.readyState !== 'open') {
+    dropLogin(id);
+    return;
+  }
+  loginPeers.delete(id);
+  entry.login.onclose = null;
+  entry.login.close();
+  return entry;
+}
+
+function createCall(id, role, peer, requested, directOnly, diagnosticId, login) {
+  if (directOnly !== true) throw Error('连接需要双方确认仅 UDP 直连。');
+  const rtc = login?.rtc ?? new RTCPeerConnection(iceConfiguration());
   const fileOnly = isFileOnly(requested);
   const tcpOnly = isTcpOnly(requested);
   const dataOnly = fileOnly || tcpOnly;
@@ -3754,6 +4023,7 @@ function createCall(id, role, peer, requested, directOnly, diagnosticId) {
     if (routeAllowed(call)) playRemote(call);
   };
   rtc.ondatachannel = ({ channel }) => adoptChannel(call, channel);
+  if (login) for (const channel of login.channels) adoptChannel(call, channel);
   rtc.onconnectionstatechange = () => {
     if (!isActiveCall(call)) return;
     const state = rtc.connectionState;
@@ -3771,6 +4041,7 @@ function createCall(id, role, peer, requested, directOnly, diagnosticId) {
       void showPath(call);
     } else if (state === 'disconnected' || state === 'failed') {
       call.hostCursor?.stop();
+      stopNativeViewer(call);
       call.directPathVerified = false;
       call.androidShareAudio?.refresh();
       clearOutputMuteRoute(call);
@@ -3887,10 +4158,12 @@ async function showPath(call) {
       }
       return;
     }
+    call.hostPair = local?.candidateType === 'host' && remote?.candidateType === 'host';
     const validPath = call.usingRelay
       ? [local, remote].every((item) => item?.protocol === 'udp' && item.candidateType === 'relay')
       : isDirectUdpPair(local, remote);
     if (!validPath) {
+      stopNativeViewer(call, false);
       call.directPathVerified = false;
       clearOutputMuteRoute(call);
       syncTcpMapSession(call, true);
@@ -3970,6 +4243,7 @@ async function showPath(call) {
         !call.switchingDisplay && track?.readyState === 'live' && track === call.videoSender.track) {
       const { snapshot, packet } = sampleHostVideoStats(stats, call.hostVideoSnapshot, track.id);
       call.hostVideoSnapshot = snapshot;
+      recordEncoderResult(stats, snapshot.outbound);
       showHostVideo(describeHostVideo(packet));
       const now = performance.now();
       void applyAutomaticFrameBudget(call, track, snapshot.outbound, packet, now);
@@ -4171,6 +4445,7 @@ function disposeCall(call) {
   call.cursorOverlay = undefined;
   closeHostNativeCapture(call);
   stopHostHdrMedia(call, false);
+  stopNativeViewer(call, false);
   closeVideoCadence(call);
   call.pointerMotion?.clear();
   call.androidShareAudio?.close();
@@ -4359,13 +4634,15 @@ async function localOffer(call, restart) {
 async function localAnswer(call, sdp, restart) {
   call.canSendCandidates = false;
   call.outgoing = [];
+  const preferredProfiles = call.preferredProfiles;
+  if (preferredProfiles?.length) sdp = tuneVideoSdp(sdp, 0, { preferredProfiles });
   await call.rtc.setRemoteDescription({ type: 'offer', sdp });
   call.remoteSet = true;
   await flushIncoming(call);
   const answer = await call.rtc.createAnswer();
   await call.rtc.setLocalDescription(call.dataOnly ? answer : {
     type: answer.type,
-    sdp: tuneVideoSdp(answer.sdp)
+    sdp: tuneVideoSdp(answer.sdp, 4000, { preferredProfiles })
   });
   await publish(call, 'answer', call.rtc.localDescription.sdp, restart);
   call.descriptionApplied = true;
@@ -4420,6 +4697,7 @@ async function switchToRelay(call) {
   if (!server) throw Error('信令服务器未提供可用的 TURN 中继。');
   call.rtc.setConfiguration({ ...iceConfiguration(), iceServers: [server], iceTransportPolicy: 'relay' });
   call.usingRelay = true;
+  call.videoRelay = server;
   call.directPathVerified = false;
   return true;
 }
@@ -4820,9 +5098,9 @@ async function showLockedMedia(call) {
   }
 }
 
-async function attachStartupCapture(call, wantsAudio, deferredQuality) {
+async function attachStartupCapture(call, wantsAudio, deferredQuality, capture) {
   const revision = call.desktopRevision;
-  const stream = await acquireCapture(call, wantsAudio);
+  const stream = await (capture ?? acquireCapture(call, wantsAudio));
   const valid = () => current === call && !call.hostSecureDesktop && call.desktopRevision === revision;
   if (!valid()) {
     for (const track of stream.getTracks()) track.stop();
@@ -4844,34 +5122,80 @@ async function attachStartupCapture(call, wantsAudio, deferredQuality) {
   if (valid()) void refreshHostOutputMute(call);
 }
 
+async function attachStartupAudio(call, capture) {
+  const valid = () => current === call && !call.hostSecureDesktop && call.desktopRevision === 0;
+  const stream = await capture.catch(() => null);
+  if (!stream) {
+    if (valid()) notice('系统声音未能启动。');
+    return;
+  }
+  const [audio] = stream.getAudioTracks();
+  try {
+    if (!valid() || audio?.readyState !== 'live') return;
+    await call.audioSender.replaceTrack(audio);
+    if (!valid()) return;
+    call.local.addTrack(audio);
+    watchHostAudioTrack(call, audio);
+    void refreshHostOutputMute(call);
+  } catch {
+    if (valid()) notice('系统声音未能启动。');
+  } finally {
+    for (const track of stream.getTracks()) if (track !== call.hostAudioTrack) track.stop();
+  }
+}
+
 async function startHost({ id, peer, sdp, display, permissions, directOnly, separateAudio, audioRequested, cursorOffer,
-  initialQuality, initialHdr, diagnosticId, relayFallback, secureDesktop, privacyActive, captureBeforeAnswer }) {
+  initialQuality, initialHdr, diagnosticId, relayFallback, secureDesktop, privacyActive, captureBeforeAnswer, loginId, nativePrepared }) {
   clearDeviceShortcut();
-  const call = createCall(id, 'host', peer, permissions, directOnly, diagnosticId);
+  const login = loginId ? takeLogin(loginId) : undefined;
+  if (loginId && !login) return api.loginSignal(id, 'expired');
+  const call = createCall(id, 'host', peer, permissions, directOnly, diagnosticId, login);
   call.relayFallback = relayFallback === true;
   call.hostSecureDesktop = secureDesktop === true;
   call.desktopRevision = 0;
   noteDescriptionCandidates(call, 'remote', sdp);
   call.displayId = display;
   if (privacyActive) showPrivacyState(call, { enabled: true });
+  let startupCapture;
   try {
     if (call.dataOnly) {
       await localAnswer(call, sdp, false);
       if (!call.directPathVerified) armRecoveryDeadline(call, directTimeout);
       return;
     }
-    await call.rtc.setRemoteDescription({ type: 'offer', sdp });
+    const wantsAudio = audioRequested === true;
+    const startupQuality = startupVideoQuality(initialQuality, { allowHdr: Boolean(initialHdr) });
+    const preferredProfiles = preferredEncoderProfiles(startupQuality);
+    call.preferredProfiles = preferredProfiles;
+    // The host has approved this desktop. Overlap the OS picker grant with SDP and ICE.
+    const remoteSdp = preferredProfiles.length ? tuneVideoSdp(sdp, 0, { preferredProfiles }) : sdp;
+    const remoteDescription = call.rtc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
+    const usePrepared = login && nativePrepared && cursorOffer && !call.hostSecureDesktop;
+    if (!call.hostSecureDesktop && (!usePrepared || wantsAudio)) {
+      startupCapture = acquireCapture(call, wantsAudio);
+      // Capture can fail before the SDP promise settles. Its consumer handles the error.
+      startupCapture.catch(() => {});
+    }
+    await remoteDescription;
     call.remoteSet = true;
     await flushIncoming(call);
     if (current !== call) return;
+    if (call.desktopRevision !== 0) throw Error('启动采集时桌面已切换。');
     const transceivers = call.rtc.getTransceivers();
-    const wantsAudio = audioRequested === true;
     const [primary, ...extraVideos] = transceivers.filter(({ receiver }) => receiver.track.kind === 'video');
-    const startupQuality = startupVideoQuality(initialQuality, { allowHdr: Boolean(initialHdr) });
     const audio = transceivers.find(({ receiver }) => receiver.track.kind === 'audio');
+    // A prepared desktop can start with a cursorless GPU frame. Reserve loopback audio
+    // independently so opening the audio device cannot hold up that first frame.
+    let native;
+    if (usePrepared && (!wantsAudio || typeof audio?.sender.setStreams === 'function')) {
+      native = await openHostNativeCapture(call, undefined);
+      if (current !== call) return;
+      if (call.desktopRevision !== 0) throw Error('启动采集时桌面已切换。');
+    }
+    if (!native && !startupCapture && !call.hostSecureDesktop) startupCapture = acquireCapture(call, wantsAudio);
     // HDR startup needs a signed quality acknowledgement. Scaling and presets need capture dimensions.
     const needsDimensions = Boolean(startupQuality?.width || startupQuality?.preset);
-    const parallelCapture = !captureBeforeAnswer && !call.hostSecureDesktop && !(needsDimensions && startupQuality.hdr) &&
+    const parallelCapture = !native && !captureBeforeAnswer && !call.hostSecureDesktop && !(needsDimensions && startupQuality.hdr) &&
       typeof primary?.sender.setStreams === 'function' && (!wantsAudio || typeof audio?.sender.setStreams === 'function');
     const deferredQuality = parallelCapture && needsDimensions ? startupQuality : undefined;
     if (parallelCapture) {
@@ -4880,7 +5204,7 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
       primary.direction = 'sendonly';
       primary.sender.setStreams(stream);
       call.videoSender = primary.sender;
-      preferHardwareVideoCodecs(primary, 'send');
+      preferHardwareVideoCodecs(primary, 'send', { preferredProfiles });
       if (wantsAudio) {
         audio.direction = 'sendonly';
         audio.sender.setStreams(separateAudio ? new MediaStream() : stream);
@@ -4888,11 +5212,9 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
       }
     } else {
       if (call.hostSecureDesktop) call.lockedMedia = createLockedMedia(wantsAudio);
-      const stream = call.lockedMedia?.stream ?? await acquireCapture(call, wantsAudio);
-      if (current !== call) {
-        for (const track of stream.getTracks()) track.stop();
-        return;
-      }
+      const stream = native ? new MediaStream([native.track]) : call.lockedMedia?.stream ?? await startupCapture;
+      if (current !== call) return;
+      if (call.desktopRevision !== 0) throw Error('启动采集时桌面已切换。');
       call.local = stream;
       if (!call.lockedMedia) watchHostAudioTrack(call, stream.getAudioTracks()[0]);
       if (current !== call) return;
@@ -4903,12 +5225,17 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
           track.contentHint = 'motion';
           call.videoSender = sender;
           const transceiver = call.rtc.getTransceivers().find((item) => item.sender === sender);
-          preferHardwareVideoCodecs(transceiver, 'send');
+          preferHardwareVideoCodecs(transceiver, 'send', { preferredProfiles });
           watchHostVideoTrack(call, track);
         } else if (track.kind === 'audio') call.audioSender = sender;
       }
     }
-    if (cursorOffer && typeof api.startNativeCapture === 'function') {
+    if (native && wantsAudio) {
+      audio.direction = 'sendonly';
+      audio.sender.setStreams(separateAudio ? new MediaStream() : call.local);
+      call.audioSender = audio.sender;
+    }
+    if (!call.hostCursorChannel && cursorOffer && typeof api.startNativeCapture === 'function') {
       // Negotiate the overlay with the initial stream, then promote the authorized video track after UDP verification.
       try { setupHostCursor(call); } catch { /* The initial track includes the system cursor. */ }
     }
@@ -4927,13 +5254,20 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     // Some WebRTC senders expose their encoding parameters only after the local answer is set.
     if (startupQuality && !deferredQuality) await setHostEncoding(call, startupQuality).catch(() => {});
     if (current !== call) return;
-    await call.rtc.setLocalDescription({ type: answer.type, sdp: tuneVideoSdp(answer.sdp) });
+    await call.rtc.setLocalDescription({ type: answer.type, sdp: tuneVideoSdp(answer.sdp, 4000, { preferredProfiles }) });
     await configureStartupQuality(call, deferredQuality ? undefined : startupQuality);
     if (current !== call) return;
     // The answer carries stream IDs only. ICE and DTLS can run while the first screen track opens.
+    if (call.desktopRevision !== 0) throw Error('启动采集时桌面已切换。');
+    const publishAnswer = publish(call, 'answer', call.rtc.localDescription.sdp).then((sent) => {
+      if (current === call && sent.initialQualityApplied && startupQuality?.hdr) {
+        void beginHostHdrMedia(call, initialHdr, true);
+      }
+      return sent;
+    });
     const [sent] = await Promise.all([
-      publish(call, 'answer', call.rtc.localDescription.sdp),
-      parallelCapture && attachStartupCapture(call, wantsAudio, deferredQuality)
+      publishAnswer,
+      parallelCapture && attachStartupCapture(call, wantsAudio, deferredQuality, startupCapture)
     ]);
     if (current !== call) return;
     call.startingCapture = false;
@@ -4941,12 +5275,17 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
       void applyHostQuality(call, call.startupQualityRequest);
     }
     call.startupQualityRequest = undefined;
-    if (sent.initialQualityApplied && startupQuality?.hdr) {
-      void beginHostHdrMedia(call, initialHdr, true);
-    }
     call.cursorNegotiated = sent.cursorOverlay === true;
-    if (call.cursorNegotiated) call.startupNativeTrack = call.videoSender?.track;
+    if (call.cursorNegotiated && !native) call.startupNativeTrack = call.videoSender?.track;
     call.descriptionApplied = true;
+    if (native && wantsAudio) {
+      void attachStartupAudio(call, startupCapture);
+      startupCapture = undefined;
+    }
+    if (native && (!call.cursorNegotiated || native.failed || call.hostCursorChannel.readyState === 'closed')) {
+      void restoreHostVideo(call);
+    }
+    if (login) void showPath(call);
     sendHostDisplays(call);
     syncHostCursor(call);
     if (call.lockedMedia && !call.hostSecureDesktop) void resumeLockedCapture(call);
@@ -4956,6 +5295,13 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
       call.cancelCapture?.();
       await api.close(id);
       notice((call.fileOnly ? '无法建立文件传输会话。' : call.tcpOnly ? '无法建立独立端口映射会话。' : '无法共享选定显示器。') + errorMessage(error));
+    }
+  } finally {
+    // A rejected offer or a desktop change can race a successful capture grant.
+    if (startupCapture) {
+      void startupCapture.then((stream) => {
+        if (call.local !== stream) for (const track of stream.getTracks()) track.stop();
+      }, () => {});
     }
   }
 }
@@ -5034,11 +5380,29 @@ const events = {
     notice('');
     await startControllerCall(id, peer, permissions, directOnly, diagnosticId, audioMode, preferences);
   },
+  'login-offer': prepareLogin,
+  'login-ended': ({ id }) => dropLogin(id),
+  'login-candidate': async ({ id, candidate }) => {
+    const entry = loginPeers.get(id);
+    if (!entry) return;
+    if (entry.remoteSet) await entry.rtc.addIceCandidate(candidate).catch(() => {});
+    else if (entry.incoming.length < 64) entry.incoming.push(candidate);
+  },
   'host-offer': startHost,
-  'hdr-media-offer': ({ id, request, sdp }) => {
+  'hdr-media-offer': ({ id, request, sdp, encodedWidth, encodedHeight }) => {
     const call = calls.get(id);
     if (!call || call.hdrMediaRequest !== request) return;
-    sendHostHdrEvent(call, { type: 'hdr-media-offer', request, sdp, relay: call.usingRelay === true });
+    sendHostHdrEvent(call, { type: 'hdr-media-offer', request, sdp, encodedWidth, encodedHeight, relay: call.usingRelay === true });
+  },
+  'hdr-media-sdr': ({ id, request, display }) => {
+    const call = calls.get(id);
+    if (!call || call.hdrMediaRequest !== request || display !== call.displayId) return;
+    call.hdrSourcePaused = true;
+    if (call.hdrMediaPresented) {
+      call.hdrMediaPresented = false;
+      void setHostEncoding(call, call.lastQuality || autoQuality).catch(() => {});
+    }
+    sendHostHdrEvent(call, { type: 'hdr-media-sdr', request, display });
   },
   'hdr-media-ended': ({ id, request }) => {
     const call = calls.get(id);
@@ -5624,7 +5988,7 @@ $('install-update').addEventListener('click', async () => {
   const install = $('install-update');
   const close = $('close-update');
   install.disabled = close.disabled = true;
-  status.textContent = '正在下载、校验并解压更新，完成后将重启。';
+  status.textContent = '正在下载并校验更新，完成后将在原目录覆盖安装并重启。';
   try {
     await api.installUpdate();
   } catch (error) {
@@ -6362,6 +6726,10 @@ $('quality-reset').addEventListener('click', () => {
   const preference = { ...autoQuality, lastPreset: 'auto', lastCustomBitrateKbps: state.customBitrateKbps };
   if (requestControllerQuality(call, preference, true)) showQualitySelection(call, autoQuality, preference);
 });
+
+void api.encoderPreference().then(profile => {
+  if (profile && !h264EncodingResults.has(profile)) h264EncodingResults.set(profile, true);
+}).catch(() => {});
 
 api.onEvent((packet) => {
   if (Object.hasOwn(events, packet.type)) run(events[packet.type])(packet);

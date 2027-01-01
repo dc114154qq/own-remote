@@ -108,6 +108,7 @@ let controllerRecovery;
 let hostRecovery;
 let inputHelper;
 let inputDrain;
+let pendingMouseUpgrade;
 let startupAdminMouse;
 let startupAdminMouseConsent;
 let startupAdminMouseAttempted = false;
@@ -123,6 +124,7 @@ let pendingDeviceShortcut = deviceShortcutsSupported ? parseShortcutArguments(pr
 const seenOffers = new Map();
 // Login has no desktop permissions and never occupies the active session slot.
 const deviceLogins = new Map();
+let desktopStandby;
 const clientLock = createClientLock({
   read: () => profile?.clientLock,
   save(value) {
@@ -1489,6 +1491,7 @@ function publishClientLockState() {
     }
     if (active?.cliStartTimeout && !active.offerSent) closeSession('客户端已锁定，命令行连接已取消。');
   }
+  refreshDesktopStandby();
   announce('client-lock-state', state);
   updateTrayMenu();
   return state;
@@ -1876,6 +1879,7 @@ function diagnosticId(session) {
 }
 
 function stopInput() {
+  pendingMouseUpgrade = undefined;
   if (active) active.inputOwner = undefined;
   if (!inputHelper) return;
   const helper = inputHelper;
@@ -1967,6 +1971,7 @@ function closeSession(message = '连接已断开。', notifyPeer = false, preser
   leaveSessionMini(session);
   clearSessionAppsRoute(session);
   active = undefined;
+  refreshDesktopStandby();
   session?.finishTurnRequest?.(null);
   if (session.role === 'host' && session.virtualSlots?.size) {
     if (restoringPrivacy) void restoringPrivacy.then(() => releaseHostVirtualDisplays(session));
@@ -2249,6 +2254,39 @@ function nativeCaptureBinary() {
     path.join(__dirname, '..', 'build', 'native-capture', 'Release', 'uu-native-capture.exe');
 }
 
+function stopDesktopStandby() {
+  desktopStandby?.worker.stop();
+  desktopStandby = undefined;
+}
+
+// Keep one idle GPU context for an already paired controller. The worker waits
+// for explicit activation and rechecks display geometry and color before capture.
+function refreshDesktopStandby() {
+  if (active || !ready || !allowHosting || hostingPaused || windowsSessionLocked || stopping ||
+      !selectedDisplay || clientLocked() || process.env.UU_QA_DIR || !sharedTexture?.importSharedTexture ||
+      !prepareNativeDesktop || !Object.values(profile.trustedControllers).some(v => v?.permissions?.includes('view'))) {
+    stopDesktopStandby();
+    return;
+  }
+  if (desktopStandby?.display === selectedDisplay) return;
+  stopDesktopStandby();
+  try {
+    const monitor = findDisplay(selectedDisplay);
+    const binary = nativeCaptureBinary();
+    if (!monitor || !fs.existsSync(binary)) return;
+    const [x, y, width, height] = physicalDisplayBounds(monitor);
+    desktopStandby = { display: selectedDisplay,
+      worker: prepareNativeDesktop(binary, { x, y, width, height }, undefined, true) };
+  } catch { /* The regular desktop capture remains available. */ }
+}
+
+function claimStandby(display) {
+  if (desktopStandby?.display !== display || !desktopStandby?.worker.ready()) return;
+  const worker = desktopStandby.worker;
+  desktopStandby = undefined;
+  return worker;
+}
+
 function prepareLoginCapture(login) {
   if (process.env.UU_QA_DIR || !sharedTexture?.importSharedTexture || !prepareNativeDesktop ||
       [...deviceLogins.values()].some(other => other.capture)) return;
@@ -2259,7 +2297,11 @@ function prepareLoginCapture(login) {
   if (!monitor || !fs.existsSync(binary)) return;
   const [x, y, width, height] = physicalDisplayBounds(monitor);
   try {
-    login.capture = prepareNativeDesktop(binary, { x, y, width, height });
+    // Leave the idle worker attached to the screen until a signed offer arrives.
+    // Abandoning a data-only login must not discard the next click's warm source.
+    if (desktopStandby?.display !== display) {
+      login.capture = prepareNativeDesktop(binary, { x, y, width, height });
+    }
     login.display = display;
     if ((login.quality?.hdr || (login.avc && (!login.quality?.height || login.quality.height >= login.maxHeight))) &&
         [720, 1080, 1440, 2160].includes(login.maxHeight) && fs.existsSync(hdrMediaBinary())) {
@@ -2285,6 +2327,10 @@ function clearDeviceLogins(peer) {
   for (const login of deviceLogins.values()) {
     if (!peer || login.peer === peer) endDeviceLogin(login.id);
   }
+}
+
+function canEnumeratePeerInterfaces() {
+  return Boolean(active) || [...deviceLogins.values()].some(login => canLogin(login.peer));
 }
 
 function canLogin(peer) {
@@ -2523,7 +2569,14 @@ async function permitHost(from, message, payload) {
     }
     endDeviceLogin(login.id, true, true);
   }
-  if (!dataOnly) clearDeviceLogins();
+  if (!dataOnly) {
+    if (!hasPin && !session.preparedCapture && !session.secureDesktop && session.cursorOffer &&
+        !clientLocked() && !privacyScreen && canShareScreen(session)) {
+      session.preparedCapture = claimStandby(session.screen);
+    }
+    stopDesktopStandby();
+    clearDeviceLogins();
+  }
   win.webContents.setBackgroundThrottling(false);
   startClipboardWatcher(session);
   if (!win.isFocused()) win.flashFrame(true);
@@ -2550,6 +2603,7 @@ async function permitHost(from, message, payload) {
   announce('host-offer', { id: session.id, peer: from, sdp, display: session.screen,
     permissions: session.permission, directOnly: true, relayFallback: session.relayFallback, separateAudio, audioRequested, cursorOffer,
     initialQuality, initialHdr: session.initialHdr, loginId: session.loginId, nativePrepared: !!session.preparedCapture,
+    coldNative: !session.loginId && !!session.preparedCapture,
     // On short signaling paths the encoder can start sooner with a live track in the answer.
     captureBeforeAnswer: signalingRttMs < 100 && payload.fastSignaling === true,
     secureDesktop: session.secureDesktop, privacyActive: privacyScreen?.session === session && privacyScreen.enabled, diagnosticId: diagnosticId(session) });
@@ -2793,6 +2847,7 @@ async function signalingRoute(preference, origin) {
 }
 
 async function connect() {
+  stopDesktopStandby();
   if (!profile.name || stopping) return;
   clearDeviceLogins();
   const revision = ++signalConnectRevision;
@@ -2841,6 +2896,7 @@ async function connect() {
         signalingRttMs = performance.now() - authSentAt;
         clearTimeout(authDeadline);
         ready = true;
+        refreshDesktopStandby();
         announce('online');
         onlineDeviceIds = new Set();
       } else if (ready && packet.type === 'devices' && Array.isArray(packet.devices)) {
@@ -2895,6 +2951,7 @@ async function connect() {
     ws = undefined;
     ready = false;
     clearDeviceLogins();
+    stopDesktopStandby();
     finishCliDeviceQuery(null);
     const message = '信令服务离线，已关闭远程控制。';
     if (recoverableSocketCodes.has(code)) closeAfterSignalingLoss(message, true);
@@ -3517,10 +3574,15 @@ function defaultAdminMouse(session) {
   return Boolean(startupAdminMouse?.stdin.writable && adminMouseSession(session) && !session.startupAdminMouseRevoked);
 }
 
-function watchStartupAdminMouse(helper) {
+function watchAdminMouse(helper) {
   const replies = createInterface({ input: helper.stdout, crlfDelay: Infinity });
   replies.on('line', (line) => {
     if (line === 'drained') helper.finishDrain?.(true);
+    if (line === 'mouse-failed' && inputHelper === helper && adminMouseSession(active) &&
+        performance.now() - (active.lastMouseFailure ?? -Infinity) >= 5000) {
+      active.lastMouseFailure = performance.now();
+      announce('notice', { message: 'Windows 未接受管理员鼠标输入。请检查当前桌面及目标应用的输入限制。' });
+    }
   });
   helper.once('close', () => {
     replies.close();
@@ -3629,7 +3691,7 @@ async function authorizeStartupAdminMouse(savePreference) {
           profile = next;
         }
         startupAdminMouse = helper;
-        watchStartupAdminMouse(helper);
+        watchAdminMouse(helper);
         return true;
       } catch (error) {
         helper.kill();
@@ -3670,6 +3732,7 @@ async function authorizeAdminMouse() {
         return;
       }
       attachInputHelper(helper);
+      watchAdminMouse(helper);
       updateTrayMenu();
       announce('notice', { message: '已允许当前远程设备点击管理员窗口。' });
     }, signal);
@@ -3695,6 +3758,34 @@ function writeInputCommands(commands) {
 }
 
 function writeScopedInput(session, owner, commands) {
+  // Preserve ordered down/up pairs only during an authorized ordinary -> admin handoff.
+  // Revocation, new sessions and unrelated drains must never replay input.
+  if (owner === session && inputHelper && !inputHelper.adminMouse && defaultAdminMouse(session)) {
+    stopInput();
+    if (inputDrain) {
+      const upgrade = { session, screen: session.screen, helper: startupAdminMouse, commands: [] };
+      pendingMouseUpgrade = upgrade;
+      const deadline = performance.now() + 150;
+      upgrade.result = inputDrain.then((released) => {
+        if (pendingMouseUpgrade !== upgrade) return false;
+        pendingMouseUpgrade = undefined;
+        if (!released || inputHelper || inputDrain || performance.now() > deadline ||
+            session !== active || session.screen !== upgrade.screen || startupAdminMouse !== upgrade.helper ||
+            !canHostInput(session.id) || !defaultAdminMouse(session)) return false;
+        return writeScopedInput(session, session, upgrade.commands);
+      });
+    }
+  }
+  if (pendingMouseUpgrade) {
+    const upgrade = pendingMouseUpgrade;
+    if (owner !== session || upgrade.session !== session) return false;
+    if (upgrade.commands.length + commands.length > 64) {
+      pendingMouseUpgrade = undefined;
+      return false;
+    }
+    upgrade.commands.push(...commands);
+    return upgrade.result;
+  }
   if (owner !== session && !inputHelper && inputDrain) return false;
   if (session.inputOwner && session.inputOwner !== owner) commands.unshift('release');
   if (!writeInputCommands(commands)) return false;
@@ -4377,6 +4468,7 @@ function bindIpc(encoder) {
     if (!enabled) clearDeviceLogins();
     allowHosting = enabled === true;
     selectedDisplay = allowHosting ? resolvedDisplay : undefined;
+    refreshDesktopStandby();
     const startupDisplay = allowHosting && restore === true ? resolvedDisplay : null;
     if (!restricted && profile.startupDisplay !== startupDisplay) {
       profile.startupDisplay = startupDisplay;
@@ -4757,6 +4849,7 @@ function bindIpc(encoder) {
     persistProfile(value);
     profile = value;
     clearDeviceLogins(peer);
+    refreshDesktopStandby();
     const message = '已删除该设备的本机配对。';
     if (active?.peer === peer) closeSession(message, true, false, false, active.role === 'host' ? 'authorization-revoked' : undefined);
     if (activeFileSession?.peer === peer) closeFileSession(message, true, false,
@@ -4900,9 +4993,9 @@ function createWindow() {
     if (permission === 'pointerLock') return canLockPointer(contents, details);
     if (permission === 'display-capture') return contents === win.webContents && canShareScreen();
     // Allow Chromium's FilteringNetworkManager to enumerate non-default LAN interfaces
-    // (e.g. Wi-Fi alongside a TUN/VPN default route) during an active session while
+    // (e.g. Wi-Fi alongside a TUN/VPN default route) during an authorized device login or session while
     // setPermissionRequestHandler continues to deny getUserMedia mic/camera access.
-    if (permission === 'media') return Boolean(active);
+    if (permission === 'media') return canEnumeratePeerInterfaces();
     return false;
   });
   let cachedDesktopSources = null;
@@ -4996,6 +5089,7 @@ function createWindow() {
 }
 
 function pauseHosting(message) {
+  stopDesktopStandby();
   clearDeviceLogins();
   hostingPaused = true;
   finishClientLockPrompt(clientLockPrompt);
@@ -5007,6 +5101,7 @@ function pauseHosting(message) {
 }
 
 function onWindowsLocked() {
+  stopDesktopStandby();
   clearDeviceLogins();
   windowsSessionLocked = true;
   const session = active;
@@ -5057,6 +5152,7 @@ async function resumeHosting(locked) {
   }
   updatePowerSaveBlocker();
   announce('display-change');
+  refreshDesktopStandby();
   if (!locked) restoreStartupAdminMouse();
 }
 
@@ -5154,6 +5250,10 @@ app.whenReady().then(() => {
     announce('display-change');
     app.emit('uu-invalidate-desktop-sources', true);
   });
+  app.on('uu-invalidate-desktop-sources', () => {
+    stopDesktopStandby();
+    refreshDesktopStandby();
+  });
   powerMonitor.on('lock-screen', onWindowsLocked);
   powerMonitor.on('suspend', () => { pauseHosting('Windows 已暂停，会话已断开。'); updatePowerSaveBlocker(); });
   powerMonitor.on('unlock-screen', () => resumeHosting(false));
@@ -5173,6 +5273,7 @@ app.on('before-quit', (event) => {
   }
   quitting = true;
   stopping = true;
+  stopDesktopStandby();
   finishCliDeviceQuery(null);
   stopCliBridge?.();
   clearTimeout(reconnect);

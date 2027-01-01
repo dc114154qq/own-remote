@@ -82,11 +82,11 @@ function nativeResult(run, result) {
   return { token: run.token, size: { width, height }, displayColor: { hdrDisplay: hdrDisplay === true, bitsPerColor } };
 }
 
-async function startNativeCapture(id, display) {
+async function startNativeCapture(id, display, cold = false) {
   const run = prepareNativeCapture(id);
   if (!run) return null;
   const { token } = run;
-  run.deadline = setTimeout(() => stopNativeCapture(run, true), display === undefined ? 300 : 3000);
+  run.deadline = setTimeout(() => stopNativeCapture(run, true), display === undefined ? (cold ? 950 : 300) : 3000);
   try {
     const started = await ipcRenderer.invoke('remote:native-capture-start', { id, token, display });
     if (started && await run.first && nativeCapture === run) {

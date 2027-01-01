@@ -74,6 +74,8 @@ function fixture(nativeWorker, hdrWorker, prepareNativeDesktop) {
     data.proof = (secret, id) => pairingProof(secret, data.viewer.id, data.host.id, id).toString('base64url');
     data.receive = receiveSignal;
     data.close = closeSession;
+    data.refreshStandby = refreshDesktopStandby;
+    data.mayEnumerate = canEnumeratePeerInterfaces;
     data.end = handleServerSessionEnd;
     data.dropSignal = () => closeAfterSignalingLoss('offline', true);
     data.state = () => ({ active, activeFileSession, hostRecovery, controllerRecovery });
@@ -211,6 +213,7 @@ test('device login reserves no desktop and promotion rechecks the pin, challenge
     assert.equal(offers().length, 1);
     const send = (kind, payload) => f.ipc('remote:login-signal', { id: loginId, kind, payload });
     assert.equal(send('answer', { sdp }), false);
+    assert.equal(f.mayEnumerate(), true);
     assert.equal(send('answer', { sdp: loginSdp }), true);
     const answer = JSON.parse(Buffer.from(f.outgoing.at(-1).message.body, 'base64url'));
     assert.equal(answer.deviceLogin, true);
@@ -257,6 +260,7 @@ test('login prewarms one GPU source but capture requires desktop authorization a
     await f.peerSignal('offer', loginId, { deviceLogin: true, issuedAt: Date.now(), directOnly: true,
       permissions: [], sdp: loginSdp });
     const send = (kind, payload) => f.ipc('remote:login-signal', { id: loginId, kind, payload });
+    assert.equal(f.mayEnumerate(), true);
     assert.equal(send('answer', { sdp: loginSdp }), true);
     const loginChallenge = JSON.parse(Buffer.from(f.outgoing.at(-1).message.body, 'base64url')).challenge;
     assert.deepEqual(actions, []);
@@ -277,7 +281,14 @@ test('login prewarms one GPU source but capture requires desktop authorization a
       }
       f.close();
     }
-    assert.deepEqual(actions, outcome === 'connect' ? ['prepare', 'start', 'finish'] : ['prepare', 'cancel']);
+    const expected = outcome === 'connect' ? ['prepare', 'start', 'finish'] : ['prepare', 'cancel'];
+    if (outcome === 'connect' || outcome === 'changed') {
+      expected.push('prepare'); // New idle worker must not start recording after disconnect.
+      assert.deepEqual(actions, expected);
+      await f.ipc('remote:hosting', { enabled: false });
+      expected.push('cancel');
+    }
+    assert.deepEqual(actions, expected);
   }
 });
 
@@ -815,6 +826,8 @@ test('switching monitors centers an off-screen OS cursor onto the new monitor on
     data.receive = receiveSignal;
     data.state = () => ({ active });
     data.close = closeSession;
+    data.refreshStandby = refreshDesktopStandby;
+    data.mayEnumerate = canEnumeratePeerInterfaces;
   `);
   data.onInput = (chunk) => writtenInputs.push(String(chunk).trim());
   script.runInNewContext({
@@ -907,4 +920,27 @@ test('native H264 requires an established direct session and compatible SDR sett
     assert.equal(f.ipc('remote:hdr-media-stop', { id, request }), true);
   }
   f.close();
+});
+
+test('standby cannot capture or grant network permissions without a verified session', async () => {
+  const actions = [];
+  const f = fixture(() => { throw Error('no capture expected'); }, undefined, (_binary, _bounds, _start, standby) => {
+    assert.equal(standby, true);
+    actions.push('prepare');
+    return { ready: () => true, stop() { actions.push('stop'); } };
+  });
+  f.refreshStandby();
+  assert.deepEqual(actions, []);
+  f.trustController(['view']);
+  f.refreshStandby();
+  f.refreshStandby();
+  assert.deepEqual(actions, ['prepare']);
+  assert.equal(f.mayEnumerate(), false);
+  const id = await f.offer({ permissions: ['view'], cursorOverlay: true });
+  assert.equal(f.events.find(e => e.type === 'host-offer' && e.id === id).coldNative, true);
+  assert.equal(f.mayEnumerate(), true);
+  f.close();
+  assert.equal(f.mayEnumerate(), false);
+  f.lockWindows();
+  assert.deepEqual(actions, ['prepare', 'stop', 'prepare', 'stop']);
 });

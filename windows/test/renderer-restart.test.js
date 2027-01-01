@@ -208,3 +208,32 @@ test('a paced disconnect keeps a full recovery timeout after the scheduled attem
   await advanceTo(48000);
   assert.deepEqual(closed, [{ id: call.id, at: 48000 }]);
 });
+
+test('late commit blocks stale clicks but a fresh gesture releases and restores pointer input', async () => {
+  const sent = [];
+  const { receiveInput, setCurrent, closed } = harness({
+    async input(id, event) { sent.push(event.type); return true; }
+  });
+  const channel = { readyState: 'open', ordered: true, maxRetransmits: null, maxPacketLifeTime: null, send() {} };
+  const call = {
+    id: 'host', role: 'host', permissions: ['view', 'input'], rtc: { connectionState: 'connected' },
+    channel, directPathVerified: true, motionInput: motionInput.createMotionInput(),
+    inputGeneration: 0, inputQueue: Promise.resolve(), switchingDisplay: true
+  };
+  setCurrent(call);
+  const send = (event) => receiveInput(call, event, JSON.stringify(event).length, channel);
+  const press = { type: 'relbutton', button: 0, down: true };
+  await send({ type: 'trackpad-begin', epoch: 1 });
+  await send({ type: 'trackpad-commit', epoch: 1, first: 1, moves: [] });
+  call.switchingDisplay = false;
+  await send(press);
+  await send({ type: 'trackpad-begin', epoch: 1 });
+  await send(press);
+  assert.deepEqual(sent, []);
+  await send({ type: 'trackpad-begin', epoch: 2 });
+  await send({ type: 'trackpad-commit', epoch: 2, first: 1, moves: [] });
+  await send(press);
+  await send({ ...press, down: false });
+  assert.deepEqual(sent, ['release', 'relbutton', 'relbutton']);
+  assert.deepEqual(closed, []);
+});

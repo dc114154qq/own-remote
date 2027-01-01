@@ -67,14 +67,21 @@ internal fun validWindowsPassword(value: String): Boolean = value.length in 1..1
 internal class DeviceIdentity(context: Context) {
     private val preferences = context.getSharedPreferences("device-identity", Context.MODE_PRIVATE)
     private val alias = "own-remote/device-wrapping/v1"
-    private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-    private val seed = loadSeed()
-    private val key = try {
-        Ed25519PrivateKeyParameters(seed, 0)
-    } finally {
-        seed.fill(0)
+    private val keyStore by lazy { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
+    private val key by lazy {
+        val seed = loadSeed()
+        try {
+            Ed25519PrivateKeyParameters(seed, 0)
+        } finally {
+            seed.fill(0)
+        }
     }
-    val id: String = base64(key.generatePublicKey().encoded)
+    val id: String by lazy { base64(key.generatePublicKey().encoded) }
+
+    init {
+        // Serialize first-time provisioning before enrollment. Returning devices can unlock in parallel.
+        if (!preferences.contains("seed")) id
+    }
 
     fun sign(message: String): String {
         val bytes = message.toByteArray(Charsets.UTF_8)

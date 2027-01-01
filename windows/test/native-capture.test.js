@@ -380,9 +380,9 @@ test('prepared desktop cannot emit frames before activation and only matches its
     child.stdin.on('data', line => commands.push(line.toString()));
     const bounds = { x: -1920, y: 0, ...size };
     const pending = prepareNativeDesktop('capture.exe', bounds, (_binary, args) => {
-      assert.deepEqual(args.slice(-2), ['--readback-on-hdr', '--wait-start']);
+      assert.deepEqual(args.slice(-2), ['--readback-on-hdr', outcome === 'dxgi' ? '--standby' : '--wait-start']);
       return child;
-    });
+    }, outcome === 'dxgi');
     assert.equal(pending.ready(), false);
     child.stdout.write('{"type":');
     child.stdout.write('"prepared"}\n');
@@ -645,4 +645,25 @@ test('encodes custom cursor RGBA bitmaps to PNG and validates bitmapId fields', 
   assert.equal(cursors.length, 1);
   assert.equal(cursors[0].bitmapId, '0123456789abcdef');
   worker.stop();
+});
+
+test('cold desktop races real video and releases a late GPU track without waiting for audio', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../app/renderer.js'), 'utf8');
+  const section = source.slice(source.indexOf('async function firstDesktopSource('), source.indexOf('async function attachStartupCapture('));
+  const closed = [];
+  const first = vm.runInNewContext(section + '\nfirstDesktopSource', {
+    closeHostNativeCapture: call => closed.push(call.nativeCapture)
+  });
+  const capture = { track: { readyState: 'live' } };
+  const call = { nativeCapture: capture };
+  const waiting = new Promise(() => {});
+  assert.equal(await first(call, waiting, Promise.resolve(capture)), capture);
+  let resolveGpu;
+  const pending = new Promise(resolve => { resolveGpu = resolve; });
+  assert.equal(await first(call, Promise.resolve({}), pending), undefined);
+  resolveGpu(capture);
+  await setImmediate();
+  assert.deepEqual(closed, [capture]);
+  assert.equal(await first(call, Promise.reject(Error('audio')), Promise.resolve(capture)), capture);
+  assert.equal(await first(call, waiting, Promise.resolve(undefined)), undefined);
 });

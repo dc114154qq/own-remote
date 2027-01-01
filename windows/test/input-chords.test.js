@@ -51,6 +51,10 @@ test('Windows helper translates keyboard chords and deterministic trackpad movem
       '12E+\r\n0A4+\r\n0A4-\r\n12E-');
     assert.equal(send('chord|ControlLeft|ControlRight|KeyV', 'chord|KeyA|KeyB', 'chord|Bogus'), '');
 
+    assert.equal(send('relbutton|0|1', 'test-fail-next', 'button|0|0|100|100', 'relbutton|2|1', 'relbutton|2|0'),
+      'MOUSE:2:0:0\r\nMOUSE:4:0:0\r\nMOUSE:8:0:0\r\nMOUSE:10:0:0');
+    assert.equal(send('test-fail-next', 'button|0|1|100|100', 'relbutton|0|0'), '');
+
     function track(x, y) {
       return 'CURSOR:' + x + ':' + y;
     }

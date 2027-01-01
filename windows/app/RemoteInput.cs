@@ -187,13 +187,17 @@ internal static partial class RemoteInput
         return 0;
     }
 
+    private static bool LastSendFailed;
+
     private static bool Send(params Input[] inputs)
     {
 #if REMOTE_INPUT_TEST
-        return RecordInputs(inputs) == inputs.Length;
+        bool sent = RecordInputs(inputs) == inputs.Length;
 #else
-        return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input))) == inputs.Length;
+        bool sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input))) == inputs.Length;
 #endif
+        LastSendFailed |= !sent;
+        return sent;
     }
 
     private static bool KeyHeld(ushort key)
@@ -590,6 +594,9 @@ internal static partial class RemoteInput
                 MoveTrackpad(cells);
                 break;
 #if REMOTE_INPUT_TEST
+            case "test-fail-next":
+                FailNextInput = true;
+                break;
             case "test-cursor":
                 TestCursor = new Point { X = Value(cells[1]), Y = Value(cells[2]) };
                 break;
@@ -617,7 +624,9 @@ internal static partial class RemoteInput
                 {
                     // Dispatch move before button so custom titlebars (e.g. Chrome/Edge close button)
                     // process hover/hit-test state prior to receiving the click.
-                    delivered = Send(at.Value) && Send(Button(button, press));
+                    bool moved = Send(at.Value);
+                    // Never leave a held button down just because positioning failed.
+                    delivered = (moved || !press) && Send(Button(button, press));
                 }
                 else
                 {
@@ -798,9 +807,11 @@ internal static partial class RemoteInput
 
 #if REMOTE_INPUT_TEST
     private static Point TestCursor;
+    private static bool FailNextInput;
 
     private static int RecordInputs(Input[] inputs)
     {
+        if (FailNextInput) { FailNextInput = false; return 0; }
         var codes = new List<string>();
         foreach (Input input in inputs)
         {

@@ -110,6 +110,7 @@ internal enum class AudioMode(val label: String) {
 open class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val background = Executors.newSingleThreadExecutor()
+    private val signalStartup = Executors.newSingleThreadExecutor()
     private val updateExecutor = Executors.newSingleThreadExecutor()
     private val appUpdate by lazy { AndroidAppUpdate() }
     private var updateBusy = false
@@ -122,6 +123,8 @@ open class MainActivity : Activity() {
     private var decoderFactory: RemoteVideoDecoderFactory? = null
     private val releasePreparedCodec = Runnable { decoderFactory?.discardPrepared() }
     private lateinit var rootContainer: FrameLayout
+    private var lobbyDrawStarted = false
+    private var deferredMedia: Result<StartupMedia>? = null
     private lateinit var lobbyView: LinearLayout
     private lateinit var serverSetupCard: LinearLayout
     private lateinit var serverSetupToggleButton: Button
@@ -236,6 +239,7 @@ open class MainActivity : Activity() {
     private var attempt: RemoteSession? = null
     private var fileAttempt: RemoteSession? = null
     private var preparedDesktopOffer: PreparedDesktopOffer? = null
+    private val releaseIdleLogin = Runnable { if (!foreground) discardDesktopOffer() }
     private var failedLoginTarget: DesktopOfferTarget? = null
     private var retryLoginAfter = 0L
     private var suggestedDesktopOffer: DesktopOfferTarget? = null
@@ -412,6 +416,7 @@ open class MainActivity : Activity() {
         val actions = touchEngine.onLongPress(SystemClock.uptimeMillis())
         dispatchPointerActions(active, actions)
     }
+    private var identityUnavailable = false
     private var signalingRetryPending = false
     private val autoReconnect = Runnable { resumeSignaling() }
     private val refresh = object : Runnable {
@@ -453,16 +458,10 @@ open class MainActivity : Activity() {
                 runOnUiThread {
                     if (destroying || isFinishing || !::rootContainer.isInitialized) {
                         result.getOrNull()?.release()
+                    } else if (!lobbyDrawStarted) {
+                        deferredMedia = result
                     } else {
-                        result.mapCatching { attachStartupMedia(it) }.onFailure {
-                            val message = "音视频初始化失败，请重新打开应用。"
-                            mediaStartupError = message
-                            cancelDeviceShortcut()
-                            status(message)
-                        }.onSuccess {
-                            if (shortcutTarget != null) lastDevicesEvent?.let(::connectDeviceShortcut)
-                            scheduleDesktopOffer(suggestedDesktopOffer)
-                        }
+                        finishMediaStartup(result)
                     }
                 }
             }
@@ -473,8 +472,28 @@ open class MainActivity : Activity() {
             val registered = preferences.getBoolean("registered", false)
             if (registered) {
                 activeOrigin = preferences.getString("origin", "").orEmpty()
-                if (activeOrigin.isNotEmpty()) signaling.connect(activeOrigin)
+                if (activeOrigin.isNotEmpty()) {
+                    signaling.connectAtStartup(activeOrigin, signalStartup)
+                    updateExecutor.execute {
+                        runCatching { identity.id }.onFailure {
+                            main.post {
+                                if (!destroying && ::statusView.isInitialized) {
+                                    identityUnavailable = true
+                                    signalingRetryPending = false
+                                    main.removeCallbacks(autoReconnect)
+                                    signaling.stop()
+                                    cancelDeviceShortcut()
+                                    devices.removeAllViews()
+                                    android.widget.Toast.makeText(this@MainActivity, "无法读取本机密钥，请检查系统密钥设置。",
+                                        android.widget.Toast.LENGTH_LONG).show()
+                                    finish()
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            signalStartup.shutdown()
             buildUi()
             if (registered) showCachedDevices()
             handleDeviceShortcut(intent)
@@ -515,6 +534,22 @@ open class MainActivity : Activity() {
         } catch (failure: Throwable) {
             context.release()
             throw failure
+        }
+    }
+
+    private fun finishMediaStartup(result: Result<StartupMedia>) {
+        if (destroying || isFinishing) {
+            result.getOrNull()?.release()
+            return
+        }
+        result.mapCatching { attachStartupMedia(it) }.onFailure {
+            val message = "音视频初始化失败，请重新打开应用。"
+            mediaStartupError = message
+            cancelDeviceShortcut()
+            status(message)
+        }.onSuccess {
+            if (shortcutTarget != null) lastDevicesEvent?.let(::connectDeviceShortcut)
+            scheduleDesktopOffer(suggestedDesktopOffer)
         }
     }
 
@@ -579,14 +614,14 @@ open class MainActivity : Activity() {
         when {
             !preferences.getBoolean("registered", false) -> "请先添加本机，再使用桌面快捷方式"
             activeOrigin != target.origin -> "快捷方式与当前服务器不匹配，请切换到对应服务器"
-            target.peer == identity.id || identity.quickPermissions(target.origin, target.peer) == null ->
+            (signaling.ready && target.peer == identity.id) || identity.quickPermissions(target.origin, target.peer) == null ->
                 "电脑的长期授权已失效，请从设备列表重新配对"
             else -> null
         }
 
     private fun connectDeviceShortcut(event: JSONObject) {
         val target = shortcutTarget ?: return
-        if (!foreground || !signaling.ready || !mediaReady) return
+        if (!foreground || !signaling.ready) return
         deviceShortcutPreflightError(target)?.let {
             cancelDeviceShortcut(it)
             return
@@ -597,6 +632,7 @@ open class MainActivity : Activity() {
         when {
             device == null -> cancelDeviceShortcut("这台电脑已从服务器移除")
             !device.optBoolean("online") -> cancelDeviceShortcut("电脑当前离线，请开机后再试")
+            !mediaReady -> status("电脑已在线，正在准备画面…")
             else -> {
                 cancelDeviceShortcut()
                 if (!beginRememberedConnection(target.origin, target.peer, deviceName(device))) {
@@ -630,7 +666,7 @@ open class MainActivity : Activity() {
     }
 
     private fun resumeSignaling() {
-        if (!signalingRetryPending || activeOrigin.isEmpty() || destroying) return
+        if (!signalingRetryPending || activeOrigin.isEmpty() || destroying || identityUnavailable) return
         signalingRetryPending = false
         main.removeCallbacks(autoReconnect)
         // Retry the registered endpoint, never an unsubmitted edit in the server field.
@@ -665,7 +701,7 @@ open class MainActivity : Activity() {
             shortcutTarget != null -> "正在重新查找电脑…"
             reconnectRequest?.fileOnly == true -> "信令中断，正在恢复文件传输连接…"
             reconnectRequest != null -> "信令中断，正在重新连接电脑…"
-            else -> shortcutPreflightError ?: "正在刷新设备状态…"
+            else -> shortcutPreflightError ?: "服务器连接中断，正在重试…"
         })
         lastDevicesEvent = null
         showCachedDevices()
@@ -801,6 +837,19 @@ open class MainActivity : Activity() {
         rootDecor.fitSystemWindows(lobbyView)
         rootContainer.addView(lobbyView, FrameLayout.LayoutParams(-1, -1))
         setContentView(rootContainer)
+        // Let the first device list draw before inflating the keyboard and the session controls.
+        rootContainer.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                rootContainer.viewTreeObserver.removeOnPreDrawListener(this)
+                lobbyDrawStarted = true
+                if (deferredMedia != null) main.post {
+                    val result = deferredMedia ?: return@post
+                    deferredMedia = null
+                    finishMediaStartup(result)
+                }
+                return true
+            }
+        })
         window.decorView.post { applyLightSystemBars(!inSession) }
     }
 
@@ -3407,7 +3456,7 @@ open class MainActivity : Activity() {
         for (index in 0 until minOf(entries.length(), 200)) {
             val device = entries.optJSONObject(index) ?: continue
             val peer = device.optString("id")
-            if (peer == identity.id || runCatching { fromBase64(peer, 32).size != 32 }.getOrDefault(true)) continue
+            if ((!cached && peer == identity.id) || runCatching { fromBase64(peer, 32).size != 32 }.getOrDefault(true)) continue
             val name = deviceName(device)
             if (peer in hidden) {
                 removed.add(peer to name)
@@ -3459,13 +3508,14 @@ open class MainActivity : Activity() {
             val saved = identity.quickPermissions(activeOrigin, peer)
             val mac = identity.savedMac(activeOrigin, peer)
             val star = if (entry.fav) "★ " else ""
-            val stateText = when {
-                online -> "在线"
-                cached -> "状态待确认"
-                else -> "离线"
+            val availability = deviceAvailability(cached, online, saved != null)
+            val stateText = availability.label
+            val canTap = availability.canTap
+            val hint = when {
+                saved == null -> "连接设置"
+                cached -> "已配对，正在确认在线状态"
+                else -> "一键连接"
             }
-            val canTap = online || cached && saved != null
-            val hint = if (saved == null) "连接设置" else "一键连接"
             val groupLabel = groups.groupFor(peer)?.name?.let { " · $it" }.orEmpty()
 
             // UU-style Light Device Hero Card (Matches Screenshot 5)
@@ -3492,15 +3542,19 @@ open class MainActivity : Activity() {
                 val badgeText = "● $stateText"
                 text = android.text.SpannableString(badgeText).apply {
                     setSpan(
-                        android.text.style.ForegroundColorSpan(if (online) Color.rgb(34, 197, 94) else Color.rgb(156, 163, 175)),
+                        android.text.style.ForegroundColorSpan(when {
+                            online -> Color.rgb(34, 197, 94)
+                            canTap -> Color.rgb(70, 154, 255)
+                            else -> Color.rgb(156, 163, 175)
+                        }),
                         0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                     )
                 }
                 textSize = 11.5f
                 setTypeface(null, android.graphics.Typeface.BOLD)
-                setTextColor(if (online) Color.WHITE else Color.rgb(107, 114, 128))
+                setTextColor(if (canTap) Color.WHITE else Color.rgb(107, 114, 128))
                 background = pillDrawable(
-                    fill = if (online) Color.rgb(24, 29, 39) else Color.rgb(236, 239, 244),
+                    fill = if (canTap) Color.rgb(24, 29, 39) else Color.rgb(236, 239, 244),
                     radius = dp(12).toFloat(),
                     stroke = Color.TRANSPARENT,
                 )
@@ -3541,7 +3595,7 @@ open class MainActivity : Activity() {
             // Hero Dark Desktop Banner — 1-tap connect (preserves exact host_name + 在线 · 一键连接 text for tests)
             val heroBg = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                if (online) intArrayOf(Color.rgb(34, 62, 118), Color.rgb(19, 30, 54), Color.rgb(13, 20, 36))
+                if (canTap) intArrayOf(Color.rgb(34, 62, 118), Color.rgb(19, 30, 54), Color.rgb(13, 20, 36))
                 else intArrayOf(Color.rgb(66, 74, 88), Color.rgb(42, 48, 59)),
             ).apply {
                 cornerRadius = dp(12).toFloat()
@@ -3556,7 +3610,7 @@ open class MainActivity : Activity() {
                 isAllCaps = false
                 setLineSpacing(dp(4).toFloat(), 1f)
                 gravity = Gravity.CENTER
-                setTextColor(if (online) Color.WHITE else Color.rgb(210, 218, 230))
+                setTextColor(if (canTap) Color.WHITE else Color.rgb(210, 218, 230))
                 background = heroBg
                 isEnabled = canTap
                 setPadding(dp(16), dp(22), dp(16), dp(22))
@@ -4069,6 +4123,10 @@ open class MainActivity : Activity() {
         val target = shortcutTarget?.let {
             DesktopOfferTarget(it.origin, it.peer, identity.savedAudioMode(it.origin, it.peer) == AudioMode.SILENT)
         } ?: suggestion
+        // A brief task switch can retain only an already authenticated, data-only login.
+        if (!foreground && target != null && preparedDesktopOffer?.target == target &&
+            preparedDesktopOffer?.available() == true && signaling.ready && target.peer in onlineDeviceIds &&
+            target.origin == activeOrigin && identity.quickPermissions(target.origin, target.peer) != null) return
         if (target != null && preparedDesktopOffer?.target == target && canPrepareDesktopOffer() &&
             signaling.ready && target.peer in onlineDeviceIds) return
         discardDesktopOffer()
@@ -7096,7 +7154,9 @@ open class MainActivity : Activity() {
     override fun onStop() {
         clearPreparedCodec()
         foreground = false
-        discardDesktopOffer()
+        if (!isFinishing && attempt == null && fileAttempt == null && preparedDesktopOffer?.available() == true) {
+            main.postDelayed(releaseIdleLogin, 12_000L)
+        } else discardDesktopOffer()
         clearMouseLock()
         mouseLockEscapeDown = false
         androidScreenShare?.backgrounded()
@@ -7125,6 +7185,7 @@ open class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        main.removeCallbacks(releaseIdleLogin)
         foreground = true
         getSystemService(InputManager::class.java)?.let {
             it.registerInputDeviceListener(physicalKeyboardListener, main)
@@ -7139,6 +7200,8 @@ open class MainActivity : Activity() {
 
     override fun onDestroy() {
         destroying = true
+        deferredMedia?.getOrNull()?.release()
+        deferredMedia = null
         clearPreparedCodec()
         discardDesktopOffer()
         clearMouseLock()
@@ -7155,6 +7218,7 @@ open class MainActivity : Activity() {
         main.removeCallbacksAndMessages(null)
         enrollCall?.cancel()
         if (updateBusy) appUpdate.cancel()
+        signalStartup.shutdownNow()
         updateExecutor.shutdownNow()
         background.shutdownNow()
         if (::signaling.isInitialized) signaling.shutDown()

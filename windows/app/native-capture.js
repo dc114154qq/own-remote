@@ -121,8 +121,8 @@ function captureArgs(bounds, fps) {
 }
 
 // Before activation the worker may only report that the GPU resources are ready.
-function prepareNativeDesktop(binary, bounds, start = spawn) {
-  const child = start(binary, [...captureArgs(bounds, defaultVideoFrameRate), '--readback-on-hdr', '--wait-start'],
+function prepareNativeDesktop(binary, bounds, start = spawn, standby = false) {
+  const child = start(binary, [...captureArgs(bounds, defaultVideoFrameRate), '--readback-on-hdr', standby ? '--standby' : '--wait-start'],
     { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   let state = 'waiting';
   let pending = '';

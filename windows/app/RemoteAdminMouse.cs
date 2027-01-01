@@ -52,7 +52,9 @@ internal static partial class RemoteInput
                     RunInputLoop(Console.In, line =>
                     {
                         bool drain = line == "drain";
+                        LastSendFailed = false;
                         Handle(drain ? "release" : line);
+                        if (LastSendFailed && IsMouseCommand(line)) Console.WriteLine("mouse-failed");
                         if (drain) Console.WriteLine("drained");
                     });
                     return 0;
@@ -86,7 +88,9 @@ internal static partial class RemoteInput
                             if (command == "release" || mouse)
                             {
                                 output.WriteLine(command);
-                                if (input.ReadLine() != "ok") throw new IOException();
+                                string response = input.ReadLine();
+                                if (response == "mouse-failed") Console.WriteLine(response);
+                                else if (response != "ok") throw new IOException();
                             }
                             if (!mouse) Handle(command);
                             if (drain) Console.WriteLine("drained");
@@ -143,10 +147,11 @@ internal static partial class RemoteInput
                         RunInputLoop(input, line =>
                         {
                             if (line != "release" && !IsMouseCommand(line)) throw new IOException();
+                            LastSendFailed = false;
                             try { Handle(line); }
                             catch (FormatException) { }
                             catch (OverflowException) { }
-                            output.WriteLine("ok");
+                            output.WriteLine(LastSendFailed ? "mouse-failed" : "ok");
                         });
                     }
                 }

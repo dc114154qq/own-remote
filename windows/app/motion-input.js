@@ -96,6 +96,9 @@ function createMotionInput() {
         completedTrackpadCommit = undefined;
       }
     },
+    canResumeTrackpad(value) {
+      return nextMotionEpoch(value, trackpadEpoch, trackpadResyncAllowed);
+    },
     beginTrackpad(value) {
       if (trackpadActive || pressed.size || !nextMotionEpoch(value, trackpadEpoch, trackpadResyncAllowed)) return false;
       active = false;

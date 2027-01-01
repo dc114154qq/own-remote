@@ -406,9 +406,9 @@ function setupHostCursor(call) {
   };
 }
 
-async function openHostNativeCapture(call, display) {
+async function openHostNativeCapture(call, display, cold = false) {
   if (typeof api.startNativeCapture !== 'function') return;
-  const native = await api.startNativeCapture(call.id, display).catch(() => null);
+  const native = await api.startNativeCapture(call.id, display, cold).catch(() => null);
   if (!native) return;
   const { token, size, displayColor } = native;
   const track = $('native-capture-track').srcObject?.getVideoTracks()[0];
@@ -1221,7 +1221,7 @@ function renderRemovedDevices(removed, locked) {
 }
 
 function iceConfiguration() {
-  const urls = Array.isArray(profile.stuns) && profile.stuns.length ? profile.stuns : [profile.stun];
+  const urls = Array.isArray(profile?.stuns) && profile.stuns.length ? profile.stuns : [profile?.stun];
   const iceServers = urls.filter((url) => typeof url === 'string' && url.startsWith('stun:')).map((url) => ({ urls: url }));
   return { iceServers, bundlePolicy: 'max-bundle', rtcpMuxPolicy: 'require' };
 }
@@ -2947,7 +2947,14 @@ function submitHostInput(call, event) {
   const generation = call.inputGeneration;
   // The main process writes commands synchronously to the same native input pipe.
   // Keep admitting ordered events while the IPC response travels back.
-  void api.input(call.id, event).catch(() => {
+  void api.input(call.id, event).then((accepted) => {
+    if (accepted === false && current === call && call.inputGeneration === generation &&
+        ['button', 'relbutton'].includes(event.type) && event.down === true &&
+        performance.now() - (call.lastRejectedClick ?? -Infinity) >= 5000) {
+      call.lastRejectedClick = performance.now();
+      notice('本次点击未提交，请检查被控端输入授权和连接状态。');
+    }
+  }).catch(() => {
     if (call.inputGeneration === generation) failHostInput(call);
   });
 }
@@ -3034,8 +3041,16 @@ function receiveReliableInput(call, event, dataLength, channel) {
         break;
       case 'trackpad-begin':
         if (call.trackpadNeedsRelease) {
-          if (dataLength <= 80) call.motionInput.skipTrackpadBegin(event.epoch);
-          break;
+          // Only a new ordered gesture can recover a discarded commit. Never replay its click.
+          if (dataLength > 80 || !call.motionInput.canResumeTrackpad(event.epoch)) break;
+          const generation = call.inputGeneration;
+          if (!await api.input(call.id, { type: 'release' }) ||
+              generation !== call.inputGeneration || !inputRouteReady(call) || call.channel !== channel) {
+            call.motionInput.skipTrackpadBegin(event.epoch);
+            break;
+          }
+          call.motionInput.suspend(true);
+          call.trackpadNeedsRelease = false;
         }
         if (dataLength > 80 || !call.motionInput.beginTrackpad(event.epoch)) {
           failHostInput(call);
@@ -5098,6 +5113,28 @@ async function showLockedMedia(call) {
   }
 }
 
+// A cold login has no prepared texture. Negotiate immediately and use the first
+// working video source. The browser stream still supplies loopback audio.
+async function firstDesktopSource(call, browser, gpu) {
+  const fallback = { browser: true };
+  const winner = await Promise.race([
+    gpu.catch(() => undefined),
+    browser.then(() => fallback, () => undefined)
+  ]);
+  if (winner === fallback) {
+    void gpu.then(capture => {
+      if (capture && call.nativeCapture === capture) return closeHostNativeCapture(call);
+    }).catch(() => {});
+    return;
+  }
+  const capture = winner ?? await gpu.catch(() => undefined);
+  if (!capture || capture.failed || capture.track.readyState !== 'live') {
+    if (capture && call.nativeCapture === capture) await closeHostNativeCapture(call);
+    return;
+  }
+  return capture;
+}
+
 async function attachStartupCapture(call, wantsAudio, deferredQuality, capture) {
   const revision = call.desktopRevision;
   const stream = await (capture ?? acquireCapture(call, wantsAudio));
@@ -5145,7 +5182,7 @@ async function attachStartupAudio(call, capture) {
 }
 
 async function startHost({ id, peer, sdp, display, permissions, directOnly, separateAudio, audioRequested, cursorOffer,
-  initialQuality, initialHdr, diagnosticId, relayFallback, secureDesktop, privacyActive, captureBeforeAnswer, loginId, nativePrepared }) {
+  initialQuality, initialHdr, diagnosticId, relayFallback, secureDesktop, privacyActive, captureBeforeAnswer, loginId, nativePrepared, coldNative }) {
   clearDeviceShortcut();
   const login = loginId ? takeLogin(loginId) : undefined;
   if (loginId && !login) return api.loginSignal(id, 'expired');
@@ -5195,9 +5232,14 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     if (!native && !startupCapture && !call.hostSecureDesktop) startupCapture = acquireCapture(call, wantsAudio);
     // HDR startup needs a signed quality acknowledgement. Scaling and presets need capture dimensions.
     const needsDimensions = Boolean(startupQuality?.width || startupQuality?.preset);
-    const parallelCapture = !native && !captureBeforeAnswer && !call.hostSecureDesktop && !(needsDimensions && startupQuality.hdr) &&
+    const coldDesktop = coldNative === true && !usePrepared && cursorOffer && !initialHdr && !privacyActive &&
+      !call.hostSecureDesktop && typeof api.startNativeCapture === 'function';
+    const parallelCapture = !native && (coldDesktop || !captureBeforeAnswer) && !call.hostSecureDesktop && !(needsDimensions && startupQuality.hdr) &&
       typeof primary?.sender.setStreams === 'function' && (!wantsAudio || typeof audio?.sender.setStreams === 'function');
     const deferredQuality = parallelCapture && needsDimensions ? startupQuality : undefined;
+    const coldSource = coldDesktop && parallelCapture
+      ? firstDesktopSource(call, startupCapture, openHostNativeCapture(call, undefined, true)) : undefined;
+    coldSource?.catch(() => {});
     if (parallelCapture) {
       call.startingCapture = true;
       const stream = new MediaStream();
@@ -5267,7 +5309,12 @@ async function startHost({ id, peer, sdp, display, permissions, directOnly, sepa
     });
     const [sent] = await Promise.all([
       publishAnswer,
-      parallelCapture && attachStartupCapture(call, wantsAudio, deferredQuality, startupCapture)
+      parallelCapture && (async () => {
+        if (coldSource) native = await coldSource;
+        if (current !== call || call.hostSecureDesktop || call.desktopRevision !== 0) return;
+        const source = native ? new MediaStream([native.track]) : startupCapture;
+        await attachStartupCapture(call, wantsAudio, deferredQuality, source);
+      })()
     ]);
     if (current !== call) return;
     call.startingCapture = false;

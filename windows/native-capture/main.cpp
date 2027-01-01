@@ -62,6 +62,7 @@ struct Options {
     bool hdrReadback = false;
     bool readbackOnHdr = false;
     bool waitForStart = false;
+    bool standby = false;
     bool avc = false;
     unsigned hdrBitrate = 0;
     unsigned hdrHeight = 1080;
@@ -80,7 +81,8 @@ bool parseOptions(int argc, char** argv, Options& options) {
     const bool encoded = options.avc || (argc >= 11 && std::string_view(argv[9]) == "--hdr-hevc");
     const bool deferredHdr = argc == 14 && encoded &&
         std::string_view(argv[11]) == "--hdr-height";
-    if ((deferredDesktop || deferredHdr) && std::string_view(argv[argc - 1]) == "--wait-start") {
+    options.standby = deferredDesktop && std::string_view(argv[argc - 1]) == "--standby";
+    if (options.standby || ((deferredDesktop || deferredHdr) && std::string_view(argv[argc - 1]) == "--wait-start")) {
         options.waitForStart = true;
         argc--;
     }
@@ -415,7 +417,7 @@ public:
             // Prepare the GPU during negotiation, but capture only after route validation.
             std::array<HANDLE, 3> signals{stopEvent(), parent_.get(), start_.get()};
             if (!options_.hdrBitrate && !emit("{\"type\":\"prepared\"}\n")) return;
-            const DWORD timeout = options_.hdrBitrate ? 32000 : 60000;
+            const DWORD timeout = options_.standby ? INFINITE : (options_.hdrBitrate ? 32000 : 60000);
             if (!start_.get() || WaitForMultipleObjects(3, signals.data(), FALSE, timeout) != WAIT_OBJECT_0 + 2) return;
             {
                 // Topology and SDR/HDR mode may have changed while the controller was idle.
@@ -431,6 +433,7 @@ public:
                 if (hdr != hdrDisplay_ || bits != bitsPerColor_) throw CaptureError{"display-changed"};
             }
         }
+        TimerResolution timerResolution;
         if (!startDuplication()) session_.StartCapture();
         char ready[256]{};
         snprintf(ready, sizeof(ready),
@@ -639,6 +642,10 @@ public:
 
     void setFrameRate(unsigned fps) {
         if (fps >= 1 && fps <= 144) maxFps_.store(fps, std::memory_order_relaxed);
+    }
+
+    DWORD commandWaitMs() const {
+        return options_.standby && WaitForSingleObject(start_.get(), 0) == WAIT_TIMEOUT ? 25 : 1;
     }
 
     void startCapture(bool dxgi) {
@@ -1353,7 +1360,7 @@ void readCommands(MonitorCapture& capture) {
         DWORD available = 0;
         if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr)) break;
         if (!available) {
-            WaitForSingleObject(capture.stopEvent(), 1);
+            WaitForSingleObject(capture.stopEvent(), capture.commandWaitMs());
             continue;
         }
         DWORD read = 0;
@@ -1394,7 +1401,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
-        TimerResolution timerResolution;
         init_apartment(apartment_type::multi_threaded);
         MonitorCapture capture(options);
         std::thread commands(readCommands, std::ref(capture));

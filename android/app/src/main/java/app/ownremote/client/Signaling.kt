@@ -31,8 +31,24 @@ internal class Signaling(
     private val onClosed: (recoverable: Boolean) -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
-    private var http: OkHttpClient = buildHttpClient(identity.savedSignalProxy())
-    private var socket: WebSocket? = null
+    private var client = lazy { buildHttpClient(identity.savedSignalProxy()) }
+    private val http get() = client.value
+    private var startupGeneration = 0L
+
+    // Warm TLS/provider initialization off the UI thread. Only the current origin may open a socket.
+    fun connectAtStartup(origin: String, executor: java.util.concurrent.Executor) {
+        val generation = ++startupGeneration
+        val initialClient = client
+        executor.execute {
+            runCatching {
+                openSocket(origin, initialClient.value, generation)
+            }.onFailure {
+                main.post { if (generation == startupGeneration) onClosed(false) }
+            }
+        }
+    }
+
+    @Volatile private var socket: WebSocket? = null
     var fastSignaling = false
         private set
     var ready = false
@@ -49,19 +65,25 @@ internal class Signaling(
         return SignalProxyRouting.applyTo(builder, config).first.build()
     }
 
-    fun updateProxy(config: SignalProxyConfig) {
-        val oldHttp = http
-        http = buildHttpClient(config)
-        oldHttp.connectionPool.evictAll()
+    @Synchronized fun updateProxy(config: SignalProxyConfig) {
+        val old = client
+        val replacement = buildHttpClient(config)
+        startupGeneration++
+        client = lazyOf(replacement)
+        if (old.isInitialized()) old.value.connectionPool.evictAll()
     }
 
     fun connect(origin: String) {
         stop()
+        openSocket(origin, http, startupGeneration)
+    }
+
+    private fun openSocket(origin: String, transport: OkHttpClient, generation: Long) {
         val endpoint = parseOrigin(origin)
         val request = Request.Builder().url(endpoint + "/v1/ws").build()
         // Authenticate on the socket reader while the activity builds its first device cards.
         val presence = presenceRequest(origin).toString()
-        socket = http.newWebSocket(request, object : WebSocketListener() {
+        val listener = object : WebSocketListener() {
             private var authStarted: Long? = null
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -86,7 +108,7 @@ internal class Signaling(
                     }
                     val started = authStarted
                     main.post {
-                        if (socket !== webSocket) return@post
+                        if (!isCurrent(webSocket)) return@post
                         try {
                             if (type == "ready") {
                                 check(started != null && !ready)
@@ -114,12 +136,17 @@ internal class Signaling(
                 response?.close()
                 disconnected(webSocket, recoverable)
             }
-        })
+        }
+        synchronized(this) {
+            if (generation == startupGeneration) socket = transport.newWebSocket(request, listener)
+        }
     }
+
+    @Synchronized private fun isCurrent(candidate: WebSocket) = socket === candidate
 
     private fun disconnected(webSocket: WebSocket, recoverable: Boolean) {
         main.post {
-            if (socket !== webSocket) return@post
+            if (!isCurrent(webSocket)) return@post
             socket = null
             ready = false
             onClosed(recoverable)
@@ -160,7 +187,8 @@ internal class Signaling(
         return send(JSONObject().put("type", "send").put("to", peer).put("message", message))
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
+        startupGeneration++
         val current = socket
         socket = null
         ready = false
@@ -169,7 +197,9 @@ internal class Signaling(
 
     fun shutDown() {
         stop()
-        http.dispatcher.cancelAll()
-        http.connectionPool.evictAll()
+        if (client.isInitialized()) {
+            http.dispatcher.cancelAll()
+            http.connectionPool.evictAll()
+        }
     }
 }
